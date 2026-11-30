@@ -15,7 +15,10 @@ import (
 // a fractional clip covers partially; under a mask clip, or touching such
 // a border, it goes through the canvas as a pixel-aligned rectangle with a
 // MaskShader, so it honours the clip stack like every other fill. Both
-// give the same bytes.
+// give the same bytes. A glyph painted with a shader reuses its cached
+// coverage the same way: the shader is evaluated at the device coordinates
+// of each draw, so a gradient or image keeps its place on the page — only
+// the coverage is cached, never a previous draw's colours.
 //
 // A cache is not safe for concurrent use; give each worker its own: no
 // locks while drawing, and a mask costs about as much to make as one
@@ -75,17 +78,25 @@ type GlyphCache struct {
 	shader  MaskShader
 	rect    Path
 	paint   Paint
+	// smask paints the first image's shader through a mask.
+	smask shaderMask
 	// shader2 and paint2 paint the second image of a canvas that draws
 	// into two.
 	shader2 MaskShader
+	smask2  shaderMask
 	paint2  Paint
 }
 
 // FillGlyph fills outline (nonzero), transformed by m into device space,
 // with paint through c. The outline is identified by font and glyph: the
-// cache assumes that equal ids have equal outlines. Small glyphs painted
-// with a solid colour are drawn from the cache; large ones, and any glyph
-// painted with a shader, are filled as paths.
+// cache assumes that equal ids have equal outlines. Small glyphs are drawn
+// from the cache; large ones are filled as paths. A glyph painted with a
+// shader is drawn from the cache too: its coverage comes from the mask,
+// while the shader is evaluated at the device coordinates of this draw, so
+// a gradient or image keeps its place on the page. On a compositor's
+// canvas (Canvas.ResetCompositor) a shader-painted glyph is filled as a
+// path, so the compositor is handed the shader itself, which it may know
+// how to paint.
 //
 // FillGlyph makes the glyph's key and looks it up before it learns that
 // the glyph lies outside the clip, and a per-glyph test would need the
@@ -99,8 +110,9 @@ func (gc *GlyphCache) FillGlyph(c *Canvas, font uint64, glyph int32, outline *Pa
 		return
 	}
 	ox, oy := math.Floor(m[4]), math.Floor(m[5])
-	if paint.Shader != nil || c.paired() && paint.second().Shader != nil || !(sigmaMax(m) <= MaxCachedEm) ||
-		!(math.Abs(ox) < 1<<24 && math.Abs(oy) < 1<<24) {
+	shader := paint.Shader != nil || c.paired() && paint.second().Shader != nil
+	if !(sigmaMax(m) <= MaxCachedEm) || !(math.Abs(ox) < 1<<24 && math.Abs(oy) < 1<<24) ||
+		shader && c.comp != nil { // a compositor is handed the shader itself
 		c.Fill(outline, m, NonZero, paint)
 		return
 	}
@@ -164,28 +176,47 @@ func (gc *GlyphCache) FillGlyph(c *Canvas, font uint64, glyph int32, outline *Pa
 	// that takes fillRect's path: an unmasked clip whose fractional
 	// borders the glyph does not reach (elsewhere the frac blitter passes
 	// runs on unchanged), an edge budget of at least two, and corners
-	// exact in float32.
-	const lim = 1 << 23
-	if st := c.top(); c.comp == nil && st.mask == nil && st.clearOfFrac(r.Intersect(clip)) && (c.r.MaxEdges == 0 || c.r.MaxEdges >= 2) &&
-		r.Min.X >= -lim && r.Min.Y >= -lim && r.Max.X <= lim && r.Max.Y <= lim {
-		c.blitMask(&c.solid.t, mask, origin, PackRGBA(paint.Color), r.Intersect(clip))
-		if c.second != nil {
-			c.blitMask(&c.solid2.t, mask, origin, PackRGBA(paint.second().Color), r.Intersect(clip))
+	// exact in float32. It paints a constant colour, so it is for solid
+	// paints only: a shader is evaluated per pixel through the canvas.
+	if !shader {
+		const lim = 1 << 23
+		if st := c.top(); c.comp == nil && st.mask == nil && st.clearOfFrac(r.Intersect(clip)) && (c.r.MaxEdges == 0 || c.r.MaxEdges >= 2) &&
+			r.Min.X >= -lim && r.Min.Y >= -lim && r.Max.X <= lim && r.Max.Y <= lim {
+			c.blitMask(&c.solid.t, mask, origin, PackRGBA(paint.Color), r.Intersect(clip))
+			if c.second != nil {
+				c.blitMask(&c.solid2.t, mask, origin, PackRGBA(paint.second().Color), r.Intersect(clip))
+			}
+			return
 		}
-		return
 	}
-	gc.shader = MaskShader{Mask: mask, X: origin.X, Y: origin.Y, Color: PackRGBA(paint.Color)}
-	gc.paint.Shader = &gc.shader
-	gc.paint.Second = nil
+	maskPaint(&gc.paint, &gc.shader, &gc.smask, paint, mask, origin)
 	if c.paired() {
-		gc.shader2 = MaskShader{Mask: mask, X: origin.X, Y: origin.Y, Color: PackRGBA(paint.second().Color)}
-		gc.paint2.Shader = &gc.shader2
+		maskPaint(&gc.paint2, &gc.shader2, &gc.smask2, paint.second(), mask, origin)
 		gc.paint.Second = &gc.paint2
+	} else {
+		gc.paint.Second = nil
 	}
 	gc.rect.Reset()
 	gc.rect.Rect(float32(r.Min.X), float32(r.Min.Y), float32(r.Dx()), float32(r.Dy()))
 	c.Fill(&gc.rect, Identity, NonZero, &gc.paint)
 	gc.shader.Mask, gc.shader2.Mask = nil, nil
+	gc.smask.Mask, gc.smask.Shader = nil, nil
+	gc.smask2.Mask, gc.smask2.Shader = nil, nil
+}
+
+// maskPaint sets p to composite the coverage of mask, moved by origin,
+// painted with src: a MaskShader for a solid colour, or sm wrapping src's
+// shader, which keeps being evaluated at the device coordinates of each
+// draw.
+func maskPaint(p *Paint, ms *MaskShader, sm *shaderMask, src *Paint, mask *image.Alpha, origin image.Point) {
+	if src.Shader != nil {
+		*sm = shaderMask{Mask: mask, X: origin.X, Y: origin.Y, Shader: src.Shader}
+		p.Shader = sm
+	} else {
+		*ms = MaskShader{Mask: mask, X: origin.X, Y: origin.Y, Color: PackRGBA(src.Color)}
+		p.Shader = ms
+	}
+	p.Second = nil
 }
 
 // blitMask composites the premultiplied colour col through mask, moved by
@@ -451,6 +482,34 @@ func (s *MaskShader) ShadeSpan(y, x int, dst []uint32) {
 			dst[i] = c
 		default:
 			dst[i] = mul255(c, uint32(a))
+		}
+	}
+}
+
+// A shaderMask paints a shader through a coverage mask whose origin is at
+// (X, Y) in device space: the shader is evaluated at each pixel's own
+// device coordinates and scaled by the mask's coverage there, with
+// MaskShader's rounding, so a cached glyph painted with a gradient or an
+// image shades exactly like the filled path. Spans must lie within the
+// mask's rectangle moved by (X, Y).
+type shaderMask struct {
+	Mask   *image.Alpha
+	X, Y   int
+	Shader Shader
+}
+
+// ShadeSpan implements Shader.
+func (s *shaderMask) ShadeSpan(y, x int, dst []uint32) {
+	s.Shader.ShadeSpan(y, x, dst)
+	o := s.Mask.PixOffset(x-s.X, y-s.Y)
+	row := s.Mask.Pix[o : o+len(dst)]
+	for i, a := range row {
+		switch a {
+		case 0:
+			dst[i] = 0
+		case 255:
+		default:
+			dst[i] = mul255(dst[i], uint32(a))
 		}
 	}
 }
