@@ -38,7 +38,28 @@ type Sampler struct {
 	// the expanded rows are kept too.
 	cached, rows bool
 	nc           nearestCache
+	// aniso, when on, makes Sample take taps bilinear samples spread over
+	// the long axis of a device pixel's footprint in the texture, so that a
+	// strongly minified direction is area-averaged while the other keeps
+	// its detail. The level is still chosen from the short axis as without
+	// it. See aniso.go.
+	aniso anisoState
 }
+
+// anisoState is an anisotropic sampling plan, shared by every pixel of a
+// Sample call. For a pixel centre (u, v) its taps are at
+// (u + (k-(taps-1)/2)·du, v + (k-(taps-1)/2)·dv) for k = 0 … taps-1,
+// an evenly spaced, centred line along the long axis of the footprint.
+type anisoState struct {
+	on     bool
+	taps   int
+	du, dv float64 // step between neighbouring taps, in level texels
+	wrap   bool
+}
+
+// maxAnisotropy bounds the taps of an anisotropic sample, and so the cost
+// of a pixel: at most 16 bilinear samples.
+const maxAnisotropy = 16
 
 // nearestCache holds, for a nearest axis-aligned sampler, the texel
 // columns of a range of device columns and the colours of one texel row
@@ -62,7 +83,19 @@ const maxCacheCols = 1 << 16
 // the nearest pixel unless smooth is set; reduced ones bilinearly from the
 // level at most twice as fine as the device.
 func (s *Sampler) Setup(t *Texture, toDevice Matrix, smooth bool) bool {
-	return s.setup(t, toDevice, smooth, false)
+	return s.setup(t, toDevice, smooth, false, 0)
+}
+
+// SetupAniso is Setup with optional anisotropic filtering: when a device
+// pixel's footprint in the texture is much longer in one direction than
+// the other, the level is still chosen from the short direction (so its
+// detail is kept) and up to maxTaps bilinear samples are averaged along
+// the long one, instead of one. maxTaps of one or less gives Setup's
+// bilinear sampling, and larger values are capped at maxAnisotropy. The
+// result away from such footprints is the same bilinear sample as Setup
+// with smoothing on. A repeating texture uses SetupWrapAniso instead.
+func (s *Sampler) SetupAniso(t *Texture, toDevice Matrix, maxTaps int) bool {
+	return s.setup(t, toDevice, true, false, clampAniso(maxTaps))
 }
 
 // SetupWrap is Setup for a texture that repeats in both directions with
@@ -72,10 +105,25 @@ func (s *Sampler) Setup(t *Texture, toDevice Matrix, smooth bool) bool {
 // rounded, so that a level still repeats with a whole number of pixels.
 // Textures of 2^30 pixels or more along an axis cannot be repeated.
 func (s *Sampler) SetupWrap(t *Texture, toDevice Matrix, smooth bool) bool {
-	return s.setup(t, toDevice, smooth, true)
+	return s.setup(t, toDevice, smooth, true, 0)
 }
 
-func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
+// SetupWrapAniso is SetupAniso for a repeating texture (see SetupWrap):
+// the taps wrap individually across the tile edges, so a footprint that
+// crosses a period is averaged over the texels it actually covers.
+func (s *Sampler) SetupWrapAniso(t *Texture, toDevice Matrix, maxTaps int) bool {
+	return s.setup(t, toDevice, true, true, clampAniso(maxTaps))
+}
+
+// clampAniso bounds a requested tap count to [1, maxAnisotropy].
+func clampAniso(maxTaps int) int {
+	if maxTaps < 1 {
+		return 1
+	}
+	return min(maxTaps, maxAnisotropy)
+}
+
+func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool, maxTaps int) bool {
 	inv, ok := toDevice.Invert()
 	if !ok || !inv.finite() || wrap && max(t.base.W, t.base.H) >= maxWrapSize {
 		return false
@@ -109,6 +157,11 @@ func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
 		!(s.unit && s.p.Kind != PlaneIndex) && s.p.W <= math.MaxInt32
 	s.rows = s.cached && math.Abs(inv[3]) < 1
 	s.nc.ok, s.nc.j = false, -1
+	if maxTaps > 1 {
+		s.planAniso(inv, maxTaps)
+	} else {
+		s.aniso = anisoState{}
+	}
 	return true
 }
 
@@ -211,6 +264,10 @@ func (s *Sampler) Release() { s.p = nil }
 // whichever band, tile or span it is drawn in. Outside the texture the
 // edge pixels repeat, or with SetupWrap the texture itself.
 func (s *Sampler) Sample(y, x int, dst []uint32) {
+	if s.aniso.on {
+		s.sampleAniso(y, x, dst)
+		return
+	}
 	if s.wrap {
 		s.sampleWrap(y, x, dst)
 		return
@@ -495,6 +552,38 @@ func (s *ImageShader) SetImageWrap(t *Texture, toDevice Matrix, smooth bool, alp
 // stencil tile of an uncoloured pattern.
 func (s *ImageShader) SetMaskWrap(t *Texture, toDevice Matrix, smooth bool) bool {
 	s.hasMask = s.mask.SetupWrap(t, toDevice, smooth)
+	return s.hasMask
+}
+
+// SetImageAniso is SetImage with anisotropic filtering (see
+// Sampler.SetupAniso): along a footprint's strongly minified direction up
+// to maxTaps bilinear samples are averaged, the other direction keeping
+// its mip level's detail. maxTaps of one or less falls back to SetImage
+// with smoothing on.
+func (s *ImageShader) SetImageAniso(t *Texture, toDevice Matrix, maxTaps, alpha uint8) bool {
+	s.alpha = uint32(alpha)
+	s.hasCol = s.col.SetupAniso(t, toDevice, int(maxTaps))
+	return s.hasCol
+}
+
+// SetMaskAniso is SetMask with anisotropic filtering (see
+// Sampler.SetupAniso).
+func (s *ImageShader) SetMaskAniso(t *Texture, toDevice Matrix, maxTaps uint8) bool {
+	s.hasMask = s.mask.SetupAniso(t, toDevice, int(maxTaps))
+	return s.hasMask
+}
+
+// SetImageWrapAniso is SetImageAniso for a texture that repeats with the
+// period of its base size (see Sampler.SetupWrapAniso).
+func (s *ImageShader) SetImageWrapAniso(t *Texture, toDevice Matrix, maxTaps, alpha uint8) bool {
+	s.alpha = uint32(alpha)
+	s.hasCol = s.col.SetupWrapAniso(t, toDevice, int(maxTaps))
+	return s.hasCol
+}
+
+// SetMaskWrapAniso is SetMaskAniso for a repeating mask texture.
+func (s *ImageShader) SetMaskWrapAniso(t *Texture, toDevice Matrix, maxTaps uint8) bool {
+	s.hasMask = s.mask.SetupWrapAniso(t, toDevice, int(maxTaps))
 	return s.hasMask
 }
 

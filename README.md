@@ -71,6 +71,11 @@ tex := stilus.NewTexture(stilus.Plane{Kind: stilus.PlaneIndex, W: w, H: h, Strid
 var img stilus.ImageShader
 img.SetImage(tex, toDevice, false, 255)        // toDevice: texture pixels → device
 
+// Anisotropic filtering for a tilted, strongly minified texture: up to 16
+// bilinear taps averaged along the footprint's long axis, the short axis
+// keeping its mip level's detail (wrapping variants end in WrapAniso).
+img.SetImageAniso(tex, toDevice, 16, 255)
+
 // Tiling patterns: a tile repeated under any affine transform; an alpha
 // tile with SetColor is the stencil of an uncoloured pattern.
 img.SetImageWrap(tile, toDevice, false, 255)   // or SetColor(c) + SetMaskWrap(alphaTile, …)
