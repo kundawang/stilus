@@ -20,7 +20,8 @@ import (
 // fixedAxis is one texture axis of a periodic sampler.
 type fixedAxis struct {
 	n      int    // texture size along the axis
-	period uint64 // n in fixed point
+	tiles  int    // texels in the period: n, or 2n when odd tiles flip
+	period uint64 // tiles in fixed point
 	step   uint64 // change per device pixel along a row, modulo period
 }
 
@@ -32,7 +33,7 @@ const fixOne = 1 << 32
 const maxWrapSize = 1 << 30
 
 func newFixedAxis(d float64, n int) fixedAxis {
-	a := fixedAxis{n: n, period: uint64(n) << 32}
+	a := fixedAxis{n: n, tiles: n, period: uint64(n) << 32}
 	a.step = uint64(math.Round(a.reduce(d) * fixOne))
 	if a.step >= a.period {
 		a.step -= a.period
@@ -40,9 +41,20 @@ func newFixedAxis(d float64, n int) fixedAxis {
 	return a
 }
 
-// reduce returns f modulo n, in [0, n] (n only by rounding).
+// newMirrorAxis is newFixedAxis for an axis whose odd tiles flip: the
+// period is two tiles, the second read backwards.
+func newMirrorAxis(d float64, n int) fixedAxis {
+	a := fixedAxis{n: n, tiles: 2 * n, period: uint64(2*n) << 32}
+	a.step = uint64(math.Round(a.reduce(d) * fixOne))
+	if a.step >= a.period {
+		a.step -= a.period
+	}
+	return a
+}
+
+// reduce returns f modulo tiles, in [0, tiles] (tiles only by rounding).
 func (a *fixedAxis) reduce(f float64) float64 {
-	fn := float64(a.n)
+	fn := float64(a.tiles)
 	if f < 0 || f >= fn {
 		f -= math.Floor(f/fn) * fn
 		if f < 0 {
@@ -53,6 +65,24 @@ func (a *fixedAxis) reduce(f float64) float64 {
 		return 0
 	}
 	return f
+}
+
+// texel returns the texel of virtual index i of the period: i, or its
+// mirror image when the axis flips odd tiles and i is in the second tile.
+func (a *fixedAxis) texel(i int) int {
+	if i >= a.n {
+		i = 2*a.n - 1 - i
+	}
+	return i
+}
+
+// pair returns the texels on either side of the fixed-point coordinate u:
+// the one it falls in and the next of the period, each through texel. At
+// the fold of a mirroring axis the pair is the edge texel twice, never
+// the opposite edge.
+func (a *fixedAxis) pair(u uint64) (i0, i1 int) {
+	i := int(u >> 32)
+	return a.texel(i), a.texel(next(i, a.tiles))
 }
 
 // at returns the coordinate of pixel x of a row whose coordinate is f at
@@ -90,7 +120,7 @@ func weight(u uint64) uint32 { return uint32(u>>24) & 0xff }
 // periodic sampler s reads for device row y.
 func (s *Sampler) rowV(y int) int {
 	m := &s.m
-	return int(s.fv.at(m[3]*(float64(y)+0.5)+m[5]+m[1]*0.5, 0) >> 32)
+	return s.fv.texel(int(s.fv.at(m[3]*(float64(y)+0.5)+m[5]+m[1]*0.5, 0) >> 32))
 }
 
 // sampleWrap is Sample for a periodic texture.
@@ -102,7 +132,12 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 	u0 := m[2]*fy + m[4] + m[0]*0.5
 	v0 := m[3]*fy + m[5] + m[1]*0.5
 	if s.unit && p.Kind == PlaneRGBA {
-		sampleUnitWrap(dst, p.Pix32[s.rowV(y)*p.Stride:][:p.W], x+int(m[4]))
+		row := p.Pix32[s.rowV(y)*p.Stride:][:p.W]
+		if s.mirror {
+			sampleUnitMirror(dst, row, x+int(m[4]))
+		} else {
+			sampleUnitWrap(dst, row, x+int(m[4]))
+		}
 		return
 	}
 	if s.bilinear {
@@ -112,7 +147,7 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 	if !s.bilinear {
 		if su == 0 && s.fv.step == 0 {
 			// One texel for the whole span.
-			c := p.At(int(u>>32), int(s.fv.at(v0, x)>>32))
+			c := p.At(s.fu.texel(int(u>>32)), s.fv.texel(int(s.fv.at(v0, x)>>32)))
 			for i := range dst {
 				dst[i] = c
 			}
@@ -120,12 +155,12 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		}
 		if s.fv.step == 0 {
 			// Axis-aligned: the row is the same for the whole span.
-			j := int(s.fv.at(v0, x) >> 32)
+			j := s.fv.texel(int(s.fv.at(v0, x) >> 32))
 			switch p.Kind {
 			case PlaneRGBA:
 				row := p.Pix32[j*p.Stride:][:p.W]
 				for i := range dst {
-					dst[i] = row[u>>32]
+					dst[i] = row[s.fu.texel(int(u>>32))]
 					if u += su; u >= pu {
 						u -= pu
 					}
@@ -133,7 +168,7 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 			case PlaneIndex:
 				row, pal := p.Pix8[j*p.Stride:][:p.W], p.Pal
 				for i := range dst {
-					dst[i] = pal[row[u>>32]]
+					dst[i] = pal[row[s.fu.texel(int(u>>32))]]
 					if u += su; u >= pu {
 						u -= pu
 					}
@@ -141,7 +176,7 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 			default:
 				row, pal := p.Pix8[j*p.Stride:][:p.Stride], p.Pal
 				for i := range dst {
-					k := uint(u >> 32)
+					k := uint(s.fu.texel(int(u >> 32)))
 					dst[i] = pal[row[k>>3]>>(7-k&7)&1]
 					if u += su; u >= pu {
 						u -= pu
@@ -154,7 +189,7 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		switch p.Kind {
 		case PlaneRGBA:
 			for i := range dst {
-				dst[i] = p.Pix32[int(v>>32)*p.Stride+int(u>>32)]
+				dst[i] = p.Pix32[s.fv.texel(int(v>>32))*p.Stride+s.fu.texel(int(u>>32))]
 				if u += su; u >= pu {
 					u -= pu
 				}
@@ -164,7 +199,7 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 			}
 		case PlaneIndex:
 			for i := range dst {
-				dst[i] = p.Pal[p.Pix8[int(v>>32)*p.Stride+int(u>>32)]]
+				dst[i] = p.Pal[p.Pix8[s.fv.texel(int(v>>32))*p.Stride+s.fu.texel(int(u>>32))]]
 				if u += su; u >= pu {
 					u -= pu
 				}
@@ -174,8 +209,8 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 			}
 		default:
 			for i := range dst {
-				k := uint(u >> 32)
-				dst[i] = p.Pal[p.Pix8[int(v>>32)*p.Stride+int(k>>3)]>>(7-k&7)&1]
+				k := uint(s.fu.texel(int(u >> 32)))
+				dst[i] = p.Pal[p.Pix8[s.fv.texel(int(v>>32))*p.Stride+int(k>>3)]>>(7-k&7)&1]
 				if u += su; u >= pu {
 					u -= pu
 				}
@@ -190,17 +225,17 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		// Axis-aligned: two rows for the whole span, mixed once per
 		// column pair.
 		v := s.fv.at(v0, x)
-		y0 := int(v >> 32)
-		y1, ty := next(y0, p.H), weight(v)
+		y0, y1 := s.fv.pair(v)
+		ty := weight(v)
 		last := -1
 		var c0, c1 uint32
 		switch p.Kind {
 		case PlaneRGBA:
 			r0, r1 := p.Pix32[y0*p.Stride:][:p.W], p.Pix32[y1*p.Stride:][:p.W]
 			for i := range dst {
-				if x0 := int(u >> 32); x0 != last {
-					x1 := next(x0, p.W)
-					c0, c1, last = lerp(r0[x0], r1[x0], ty), lerp(r0[x1], r1[x1], ty), x0
+				if k := int(u >> 32); k != last {
+					x0, x1 := s.fu.pair(u)
+					c0, c1, last = lerp(r0[x0], r1[x0], ty), lerp(r0[x1], r1[x1], ty), k
 				}
 				dst[i] = lerp(c0, c1, weight(u))
 				if u += su; u >= pu {
@@ -210,9 +245,9 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		case PlaneIndex:
 			r0, r1, pal := p.Pix8[y0*p.Stride:][:p.W], p.Pix8[y1*p.Stride:][:p.W], p.Pal
 			for i := range dst {
-				if x0 := int(u >> 32); x0 != last {
-					x1 := next(x0, p.W)
-					c0, c1, last = lerp(pal[r0[x0]], pal[r1[x0]], ty), lerp(pal[r0[x1]], pal[r1[x1]], ty), x0
+				if k := int(u >> 32); k != last {
+					x0, x1 := s.fu.pair(u)
+					c0, c1, last = lerp(pal[r0[x0]], pal[r1[x0]], ty), lerp(pal[r0[x1]], pal[r1[x1]], ty), k
 				}
 				dst[i] = lerp(c0, c1, weight(u))
 				if u += su; u >= pu {
@@ -222,12 +257,12 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		default:
 			r0, r1, pal := p.Pix8[y0*p.Stride:][:p.Stride], p.Pix8[y1*p.Stride:][:p.Stride], p.Pal
 			for i := range dst {
-				if x0 := int(u >> 32); x0 != last {
-					x1 := next(x0, p.W)
+				if k := int(u >> 32); k != last {
+					x0, x1 := s.fu.pair(u)
 					s0, s1 := 7-uint(x0)&7, 7-uint(x1)&7
 					c0 = lerp(pal[r0[x0>>3]>>s0&1], pal[r1[x0>>3]>>s0&1], ty)
 					c1 = lerp(pal[r0[x1>>3]>>s1&1], pal[r1[x1>>3]>>s1&1], ty)
-					last = x0
+					last = k
 				}
 				dst[i] = lerp(c0, c1, weight(u))
 				if u += su; u >= pu {
@@ -243,8 +278,8 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		// gives what lerp gives for each of the four equal channels.
 		pix, pal, st := p.Pix8, p.Pal, p.Stride
 		for i := range dst {
-			x0, y0 := int(u>>32), int(v>>32)
-			x1, y1 := next(x0, p.W), next(y0, p.H)
+			x0, x1 := s.fu.pair(u)
+			y0, y1 := s.fv.pair(v)
 			r0, r1 := pix[y0*st:], pix[y1*st:]
 			tx, ty := weight(u), weight(v)
 			a := (uint32(uint8(pal[r0[x0]]))*(256-tx) + uint32(uint8(pal[r0[x1]]))*tx) >> 8
@@ -263,8 +298,8 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		// One byte a texel, through the palette.
 		pix, pal, st := p.Pix8, p.Pal, p.Stride
 		for i := range dst {
-			x0, y0 := int(u>>32), int(v>>32)
-			x1, y1 := next(x0, p.W), next(y0, p.H)
+			x0, x1 := s.fu.pair(u)
+			y0, y1 := s.fv.pair(v)
 			r0, r1 := pix[y0*st:], pix[y1*st:]
 			tx := weight(u)
 			a := lerp(pal[r0[x0]], pal[r0[x1]], tx)
@@ -280,8 +315,8 @@ func (s *Sampler) sampleWrap(y, x int, dst []uint32) {
 		return
 	}
 	for i := range dst {
-		x0, y0 := int(u>>32), int(v>>32)
-		x1, y1 := next(x0, p.W), next(y0, p.H)
+		x0, x1 := s.fu.pair(u)
+		y0, y1 := s.fv.pair(v)
 		tx := weight(u)
 		a := lerp(p.At(x0, y0), p.At(x1, y0), tx)
 		b := lerp(p.At(x0, y1), p.At(x1, y1), tx)
@@ -322,5 +357,24 @@ func sampleUnitWrap(dst, row []uint32, off int) {
 	}
 	for i < len(dst) {
 		i += copy(dst[i:], dst[:i])
+	}
+}
+
+// sampleUnitMirror is sampleUnitWrap for a row whose odd tiles flip:
+// dst[i] = row[mirror of (off+i) mod 2n], n = len(row). Runs of the
+// forward tile are copied, the flipped ones read backwards.
+func sampleUnitMirror(dst, row []uint32, off int) {
+	n := len(row)
+	o := wrapIndex(off, 2*n)
+	for i := 0; i < len(dst); {
+		if o < n {
+			i += copy(dst[i:], row[o:n])
+			o = n
+			continue
+		}
+		for ; i < len(dst) && o < 2*n; i, o = i+1, o+1 {
+			dst[i] = row[2*n-1-o]
+		}
+		o = 0
 	}
 }

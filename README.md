@@ -148,6 +148,10 @@ img.SetImage(tex, toDevice, false, 255)        // toDevice: texture pixels → d
 // tile with SetColor is the stencil of an uncoloured pattern.
 img.SetImageWrap(tile, toDevice, false, 255)   // or SetColor(c) + SetMaskWrap(alphaTile, …)
 
+// Mirrored tiling: every other tile flips, so asymmetric tiles repeat
+// without seams (SetMaskMirror for the stencil form).
+img.SetImageMirror(tile, toDevice, false, 255)
+
 // Gradients: a ramp of premultiplied colours over t in [0, 1], evenly
 // spaced or at knots (interpolated, with exact hard stops).
 var g stilus.LinearGradient                    // or RadialGradient (two circles)

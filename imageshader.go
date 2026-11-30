@@ -23,6 +23,10 @@ type Sampler struct {
 	// wrap says that p repeats in both directions with its size as
 	// period, rather than its edge pixels.
 	wrap bool
+	// mirror says that odd tiles of a repeating p flip: the period is
+	// two tiles, the second read backwards, so that neighbouring tiles
+	// meet at a shared edge instead of a seam.
+	mirror bool
 	// fu and fv step the coordinates of a periodic texture along rows.
 	fu, fv fixedAxis
 	// levels says that p is indexed and its colours are levels of alpha
@@ -62,7 +66,7 @@ const maxCacheCols = 1 << 16
 // the nearest pixel unless smooth is set; reduced ones bilinearly from the
 // level at most twice as fine as the device.
 func (s *Sampler) Setup(t *Texture, toDevice Matrix, smooth bool) bool {
-	return s.setup(t, toDevice, smooth, false)
+	return s.setup(t, toDevice, smooth, false, false)
 }
 
 // SetupWrap is Setup for a texture that repeats in both directions with
@@ -72,10 +76,20 @@ func (s *Sampler) Setup(t *Texture, toDevice Matrix, smooth bool) bool {
 // rounded, so that a level still repeats with a whole number of pixels.
 // Textures of 2^30 pixels or more along an axis cannot be repeated.
 func (s *Sampler) SetupWrap(t *Texture, toDevice Matrix, smooth bool) bool {
-	return s.setup(t, toDevice, smooth, true)
+	return s.setup(t, toDevice, smooth, true, false)
 }
 
-func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
+// SetupMirror is SetupWrap with every other tile flipped: the period is
+// twice the base size and coordinates in an odd tile read the texels in
+// reverse, so that adjacent tiles mirror each other and meet at a shared
+// edge colour — a pattern of asymmetric tiles tiles without seams.
+// Bilinear samples at a fold read the edge texel twice, never the
+// opposite edge. Mip levels follow the same doubled period.
+func (s *Sampler) SetupMirror(t *Texture, toDevice Matrix, smooth bool) bool {
+	return s.setup(t, toDevice, smooth, true, true)
+}
+
+func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap, mirror bool) bool {
 	inv, ok := toDevice.Invert()
 	if !ok || !inv.finite() || wrap && max(t.base.W, t.base.H) >= maxWrapSize {
 		return false
@@ -93,6 +107,7 @@ func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
 		s.p = t.Level(k)
 	}
 	s.wrap = wrap
+	s.mirror = mirror
 	if k > 0 {
 		inv = inv.Mul(Scale(float64(s.p.W)/float64(t.base.W), float64(s.p.H)/float64(t.base.H)))
 	}
@@ -101,7 +116,11 @@ func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
 	s.unit = !s.bilinear && inv[0] == 1 && inv[1] == 0 && inv[2] == 0 && inv[3] == 1 &&
 		inv[4] == math.Trunc(inv[4]) && math.Abs(inv[4]) < 1<<30
 	if wrap {
-		s.fu, s.fv = newFixedAxis(inv[0], s.p.W), newFixedAxis(inv[1], s.p.H)
+		if mirror {
+			s.fu, s.fv = newMirrorAxis(inv[0], s.p.W), newMirrorAxis(inv[1], s.p.H)
+		} else {
+			s.fu, s.fv = newFixedAxis(inv[0], s.p.W), newFixedAxis(inv[1], s.p.H)
+		}
 	}
 	s.levels = s.p.Kind == PlaneIndex && t.alpha
 	s.opaque = t.isOpaque()
@@ -209,7 +228,8 @@ func (s *Sampler) Release() { s.p = nil }
 // pixel's coordinates are computed from its own position rather than
 // accumulated along the span, so that a pixel samples the same texel
 // whichever band, tile or span it is drawn in. Outside the texture the
-// edge pixels repeat, or with SetupWrap the texture itself.
+// edge pixels repeat, or with SetupWrap the texture itself, with
+// SetupMirror the texture with every other tile flipped.
 func (s *Sampler) Sample(y, x int, dst []uint32) {
 	if s.wrap {
 		s.sampleWrap(y, x, dst)
@@ -498,6 +518,23 @@ func (s *ImageShader) SetMaskWrap(t *Texture, toDevice Matrix, smooth bool) bool
 	return s.hasMask
 }
 
+// SetImageMirror is SetImageWrap with every other tile flipped (see
+// Sampler.SetupMirror): adjacent tiles mirror each other, so a coloured
+// pattern of asymmetric tiles repeats without seams.
+func (s *ImageShader) SetImageMirror(t *Texture, toDevice Matrix, smooth bool, alpha uint8) bool {
+	s.alpha = uint32(alpha)
+	s.hasCol = s.col.SetupMirror(t, toDevice, smooth)
+	return s.hasCol
+}
+
+// SetMaskMirror is SetMaskWrap with every other tile flipped (see
+// Sampler.SetupMirror): with SetColor, a stencil tile that repeats
+// without seams.
+func (s *ImageShader) SetMaskMirror(t *Texture, toDevice Matrix, smooth bool) bool {
+	s.hasMask = s.mask.SetupMirror(t, toDevice, smooth)
+	return s.hasMask
+}
+
 // srcRow implements rowSource: an RGBA texture moved by whole pixels,
 // without a mask, is its own pixels times alpha where the span lies within
 // the texture, or within one period of a repeating one (elsewhere, Sample
@@ -513,7 +550,7 @@ func (s *ImageShader) srcRow(y, x, n int) ([]uint32, uint32, bool) {
 		row, ok := c.nearestRow(clampIndex(v0, c.p.H), u0, x, n)
 		return row, s.alpha, ok
 	}
-	if !c.unit || c.p.Kind != PlaneRGBA {
+	if !c.unit || c.p.Kind != PlaneRGBA || c.mirror {
 		return nil, 0, false
 	}
 	p, m := c.p, &c.m
@@ -607,12 +644,17 @@ func (s *ImageShader) ShadeSpan(y, x int, dst []uint32) {
 // v first for axis-aligned samplers; the order moves a channel by at most
 // 1). With Wrap, the plane repeats with its size as period: coordinates
 // are reduced modulo W and H (in 32.32 fixed point along a row) and
-// bilinear pairs at the border take the opposite edge.
+// bilinear pairs at the border take the opposite edge. With Mirror, odd
+// tiles flip: coordinates are reduced modulo 2W and 2H, and a coordinate
+// past W (H) reads the texels in reverse — texel i of the second tile is
+// texel 2W−1−i (2H−1−i) — so bilinear pairs at a fold read the edge texel
+// twice, never the opposite edge.
 type SamplerForm struct {
 	Plane    *Plane // the mip level sampled; shared, must not be changed
 	Inv      Matrix
 	Bilinear bool
 	Wrap     bool
+	Mirror   bool // odd tiles flip; Wrap is set too
 }
 
 // Form returns what the sampler reads, and false when it is not set up.
@@ -620,7 +662,7 @@ func (s *Sampler) Form() (SamplerForm, bool) {
 	if s.p == nil {
 		return SamplerForm{}, false
 	}
-	return SamplerForm{Plane: s.p, Inv: s.m, Bilinear: s.bilinear, Wrap: s.wrap}, true
+	return SamplerForm{Plane: s.p, Inv: s.m, Bilinear: s.bilinear, Wrap: s.wrap, Mirror: s.mirror}, true
 }
 
 // ImageForm describes an ImageShader for a renderer that samples itself.

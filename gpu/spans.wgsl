@@ -326,9 +326,24 @@ fn lerp8(a: u32, b: u32, t: u32) -> u32 {
     return m;
 }
 
+// texMirror is the texel of virtual index i of a mirroring axis of n
+// texels: i, or its mirror image 2n−1−i in the flipped second tile.
+fn texMirror(i: u32, n: u32) -> u32 {
+    if (i >= n) {
+        return 2u * n - 1u - i;
+    }
+    return i;
+}
+
 // texIndex is the pixel of [0, n) that u falls in: clamped to the edges,
-// or modulo n when the plane repeats.
-fn texIndex(u: f32, n: u32, wrap: bool) -> u32 {
+// or modulo the period when the plane repeats (2n with odd tiles flipped
+// when mirroring).
+fn texIndex(u: f32, n: u32, wrap: bool, mirror: bool) -> u32 {
+    if (mirror) {
+        let m = 2u * n;
+        let r = u - floor(u / f32(m)) * f32(m);
+        return texMirror(min(u32(max(r, 0.0)), m - 1u), n);
+    }
     if (wrap) {
         let r = u - floor(u / f32(n)) * f32(n);
         return min(u32(max(r, 0.0)), n - 1u);
@@ -343,8 +358,15 @@ fn texIndex(u: f32, n: u32, wrap: bool) -> u32 {
 }
 
 // texSplit returns the pixels on either side of u and the weight of the
-// second in 1/256: stilus's split, or its periodic counterpart.
-fn texSplit(u: f32, n: u32, wrap: bool) -> vec3<u32> {
+// second in 1/256: stilus's split, or its periodic counterpart. Mirrored,
+// a pair at a fold is the edge texel twice, never the opposite edge.
+fn texSplit(u: f32, n: u32, wrap: bool, mirror: bool) -> vec3<u32> {
+    if (mirror) {
+        let m = 2u * n;
+        let r = max(u - floor(u / f32(m)) * f32(m), 0.0);
+        let i = min(u32(r), m - 1u);
+        return vec3<u32>(texMirror(i, n), texMirror((i + 1u) % m, n), u32((r - f32(i)) * 256.0));
+    }
     if (wrap) {
         let r = max(u - floor(u / f32(n)) * f32(n), 0.0);
         let i = min(u32(r), n - 1u);
@@ -371,11 +393,12 @@ fn sampleAt(q: u32, p: vec2<f32>) -> u32 {
     var u = wf(q + 10u) + wf(q + 4u) * dx + wf(q + 6u) * dy;
     var v = wf(q + 11u) + wf(q + 5u) * dx + wf(q + 7u) * dy;
     let wrap = (fl & 2u) != 0u;
+    let mirror = (fl & 4u) != 0u;
     if ((fl & 1u) == 0u) {
-        return store[off + texIndex(v, h, wrap) * w + texIndex(u, w, wrap)];
+        return store[off + texIndex(v, h, wrap, mirror) * w + texIndex(u, w, wrap, mirror)];
     }
-    let sx = texSplit(u - 0.5, w, wrap);
-    let sy = texSplit(v - 0.5, h, wrap);
+    let sx = texSplit(u - 0.5, w, wrap, mirror);
+    let sy = texSplit(v - 0.5, h, wrap, mirror);
     let r0 = off + sy.x * w;
     let r1 = off + sy.y * w;
     let a = lerp8(store[r0 + sx.x], store[r0 + sx.y], sx.z);
