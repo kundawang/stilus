@@ -33,7 +33,7 @@ var s stilus.Stroker
 s.Stroke(r, path, matrix, &stilus.StrokeStyle{Width: 1, Cap: stilus.RoundCap, Dash: []float64{3, 2}})
 r.Rasterize(stilus.NonZero, blitter)
 
-// 3. Canvas – the display-list device: Fill/Stroke/ClipPath/ClipRect/PopClip
+// 3. Canvas – the display-list device: Fill/Stroke/ClipPath/ClipPathInverse/ClipRect/PopClip
 c := stilus.NewCanvas(img)                        // *image.RGBA owned by the caller
 c.Reset(img, band)                                // tile/band/viewport rendering
 c.ClipRect(stilus.Rect{X0: 0, Y0: 0, X1: 842, Y1: 595}, ctm)

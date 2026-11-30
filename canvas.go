@@ -88,12 +88,13 @@ type Canvas struct {
 	shader2 ShaderBlitter
 	pair    pairBlitter
 
-	mread  maskBlitter
-	frac   fracBlitter
-	scale  scaleBlitter
-	writer maskWriter
-	stack  []clipState
-	masks  []*clipMask
+	mread   maskBlitter
+	frac    fracBlitter
+	scale   scaleBlitter
+	writer  maskWriter
+	iwriter inverseMaskWriter
+	stack   []clipState
+	masks   []*clipMask
 	// overflow counts clips pushed beyond MaxClipDepth; they clip away
 	// everything (empty) without growing the stack.
 	overflow int
@@ -601,7 +602,7 @@ func (c *Canvas) ClipRect(r Rect, m Matrix) {
 	}
 	c.tmp.Reset()
 	c.tmp.Rect(float32(r.X0), float32(r.Y0), float32(r.X1-r.X0), float32(r.Y1-r.Y0))
-	c.clipMask(&c.tmp, m, NonZero, nil)
+	c.clipMask(&c.tmp, m, NonZero, nil, false)
 }
 
 // ClipPath intersects the clip with p under m. Rectangles ("re W n") take
@@ -613,7 +614,24 @@ func (c *Canvas) ClipPath(p *Path, m Matrix, rule FillRule) {
 		c.push(c.top().intersectRect(m.transformRect(r)))
 		return
 	}
-	c.clipMask(p, m, rule, nil)
+	c.clipMask(p, m, rule, nil, false)
+}
+
+// ClipPathInverse intersects the clip with the complement of p filled with
+// rule under m: it keeps what ClipPath would remove. The complement is
+// taken within the current clip, so it is bounded by the canvas region and
+// never includes the infinite area outside the path. Fractional edges keep
+// their coverage: a pixel covered by the path with coverage a keeps
+// round((255−a)·parent/255) of the enclosing clip. The result is an
+// ordinary clip level: later Fill, Stroke, nested clips and PopClip observe
+// it exactly as they do after ClipPath.
+//
+// An empty path, or one whose transformed bounds miss the current clip,
+// leaves the clip unchanged; a path covering the whole current clip clips
+// everything away. A non-finite transform clips everything away as well.
+func (c *Canvas) ClipPathInverse(p *Path, m Matrix, rule FillRule) {
+	defer c.clipGuard(c.ClipDepth())
+	c.clipMask(p, m, rule, nil, true)
 }
 
 // ClipStroke intersects the clip with the area a stroke of p with style st
@@ -626,12 +644,13 @@ func (c *Canvas) ClipStroke(p *Path, m Matrix, st *StrokeStyle) {
 		c.push(clipState{})
 		return
 	}
-	c.clipMask(p, m, NonZero, st)
+	c.clipMask(p, m, NonZero, st, false)
 }
 
 // clipMask pushes the clip of p filled with rule, or stroked with st if st
-// is not nil.
-func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
+// is not nil. When inverse is set, the mask instead holds the path's
+// complement within the enclosing clip, over the full enclosing bounds.
+func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle, inverse bool) {
 	cur := *c.top()
 	if c.full() || cur.bounds.Empty() || !m.finite() {
 		c.push(clipState{})
@@ -654,26 +673,38 @@ func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
 		c.push(clipState{})
 		return
 	}
-	ib := image.Rect(
-		int(math.Floor(max(bb.X0, -lim))), int(math.Floor(max(bb.Y0, -lim))),
-		int(math.Ceil(min(bb.X1, lim))), int(math.Ceil(min(bb.Y1, lim))),
-	).Intersect(cur.bounds)
-	if ib.Empty() {
-		c.push(clipState{})
-		return
+	// An inverse mask is authoritative over the whole enclosing clip: its
+	// domain is cur.bounds, not the path's box, so the complement never
+	// implies anything outside the canvas.
+	ib := cur.bounds
+	if !inverse {
+		ib = image.Rect(
+			int(math.Floor(max(bb.X0, -lim))), int(math.Floor(max(bb.Y0, -lim))),
+			int(math.Ceil(min(bb.X1, lim))), int(math.Ceil(min(bb.Y1, lim))),
+		).Intersect(cur.bounds)
+		if ib.Empty() {
+			c.push(clipState{})
+			return
+		}
 	}
 	depth := len(c.stack)
 	for len(c.masks) <= depth {
 		c.masks = append(c.masks, &clipMask{})
 	}
 	mk := c.masks[depth]
-	mk.reset(ib)
-	c.writer.m = mk
+	mk.reset(ib, inverse)
 	c.setClip(ib)
 	c.r.Reset()
 	// The mask holds the path's coverage times the enclosing masks; the
 	// rectangle clips stay exact in rect and are applied when drawing.
-	var b Blitter = &c.writer
+	var b Blitter
+	if inverse {
+		c.iwriter.m, c.iwriter.parent = mk, cur.mask
+		b = &c.iwriter
+	} else {
+		c.writer.m = mk
+		b = &c.writer
+	}
 	if st != nil {
 		if pr.dense {
 			c.scale.f, c.scale.next = uint32(math.Round(pr.f*255)), b
@@ -688,14 +719,25 @@ func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
 		c.r.AddPath(p, m)
 	}
 	c.checkBudget()
-	if cur.mask != nil {
+	if cur.mask != nil && !inverse {
+		// The inverse writer folds the parent mask into the complement
+		// itself, so the rasterized coverage must not be scaled again.
 		c.mread.m, c.mread.next = cur.mask, b
 		b = &c.mread
 	}
 	c.r.Rasterize(rule, b)
+	if inverse {
+		c.iwriter.finalize()
+	}
 	n := cur
 	n.mask = mk
-	n.lim = cur.lim.Intersect(ib)
+	if inverse {
+		// The complement reaches the whole enclosing clip: keep the
+		// integer limit and the derived bounds of the parent state.
+		n.lim = cur.lim
+	} else {
+		n.lim = cur.lim.Intersect(ib)
+	}
 	n.derive()
 	c.push(n)
 }

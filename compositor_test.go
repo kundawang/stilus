@@ -106,15 +106,19 @@ func TestCompositorRegion(t *testing.T) {
 // gives them.
 type stripBlitter struct {
 	stilus.Blitter
-	cov    []uint8
-	strips *int
-	masked *int
+	cov     []uint8
+	strips  *int
+	masked  *int
+	inverse *int
 }
 
 func (b *stripBlitter) BlitStrip(s *stilus.Strip) {
 	*b.strips++
 	if s.Mask != nil {
 		*b.masked++
+		if s.Mask.Inverse() {
+			*b.inverse++
+		}
 	}
 	for j := s.Y0; j < s.Y1; j++ {
 		var x int
@@ -127,13 +131,14 @@ func (b *stripBlitter) BlitStrip(s *stilus.Strip) {
 
 type stripCompositor struct {
 	imageCompositor
-	sb     stripBlitter
-	strips int
-	masked int
+	sb      stripBlitter
+	strips  int
+	masked  int
+	inverse int
 }
 
 func (c *stripCompositor) Blitter(p *stilus.Paint) stilus.Blitter {
-	c.sb.Blitter, c.sb.strips, c.sb.masked = c.imageCompositor.Blitter(p), &c.strips, &c.masked
+	c.sb.Blitter, c.sb.strips, c.sb.masked, c.sb.inverse = c.imageCompositor.Blitter(p), &c.strips, &c.masked, &c.inverse
 	return &c.sb
 }
 
@@ -191,5 +196,40 @@ func TestStripBlitterScenes(t *testing.T) {
 	}
 	if total == 0 || masked == 0 {
 		t.Fatalf("%d strips handed over, %d masked", total, masked)
+	}
+}
+
+// TestStripBlitterInverseClip: strips under an inverse clip mask give the
+// bytes of drawing through the same clip on the canvas, and the Strip's
+// mask reports itself as inverse.
+func TestStripBlitterInverseClip(t *testing.T) {
+	size := image.Rect(0, 0, 48, 32)
+	var hole, line stilus.Path
+	hole.Rect(8, 6, 28, 20)
+	line.MoveTo(2, 2)
+	line.LineTo(46, 30)
+	draw := func(c *stilus.Canvas) {
+		c.ClipPathInverse(&hole, stilus.Identity, stilus.NonZero)
+		c.Stroke(&line, stilus.Identity, &stilus.StrokeStyle{Width: 3},
+			&stilus.Paint{Color: color.RGBA{0, 0, 0, 255}})
+		c.PopClip()
+	}
+	want, got := image.NewRGBA(size), image.NewRGBA(size)
+	c := stilus.NewCanvas(want)
+	draw(c)
+	if c.Err() != nil {
+		t.Fatal(c.Err())
+	}
+	comp := &stripCompositor{imageCompositor: imageCompositor{dst: got}}
+	c.ResetCompositor(comp, size)
+	draw(c)
+	if c.Err() != nil {
+		t.Fatal(c.Err())
+	}
+	if comp.strips == 0 || comp.masked == 0 || comp.inverse == 0 {
+		t.Fatalf("no masked strips handed over: %d strips, %d masked, %d inverse", comp.strips, comp.masked, comp.inverse)
+	}
+	if !bytes.Equal(want.Pix, got.Pix) {
+		t.Fatalf("%d bytes differ (%d strips)", diffBytes(want.Pix, got.Pix), comp.strips)
 	}
 }

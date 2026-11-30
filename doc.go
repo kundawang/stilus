@@ -21,8 +21,8 @@
 //     for a LineSink, such as a Rasterizer or a PathSink.
 //   - Canvas combines both with a clip stack and compositing
 //     onto a caller-owned *image.RGBA. Its methods map one to one onto a
-//     display-list device: Fill, Stroke, ClipPath, ClipRect, ClipStroke,
-//     PopClip.
+//     display-list device: Fill, Stroke, ClipPath, ClipPathInverse,
+//     ClipRect, ClipStroke, PopClip.
 //   - Shaders paint what a solid colour cannot, per span: ImageShader
 //     (Texture with mip levels, edge-repeating or periodic for pattern
 //     tiles), LinearGradient and RadialGradient (a
