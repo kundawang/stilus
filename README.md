@@ -175,6 +175,13 @@ gc.FillGlyph(c, fontID, glyphID, outline, m, paint)
 `Canvas.ClipStroke` clips to the area a stroke paints, for strokes and
 stroked text painted with a shader.
 
+`Canvas.ClipPathFeather` clips to a path with a soft edge: the path's hard
+coverage is replaced by its normalized box blur of a given radius (radius 1
+averages the 3×3 neighbourhood), giving a mask that is fully opaque well
+inside the path, ramps across the boundary and is zero beyond the radius.
+It intersects the current clip like `ClipPath`, nests and pops the same way,
+and stays byte-identical across tiles; radius 0 is exactly `ClipPath`.
+
 **CMYK.** `Canvas.ResetPair(cmy, k, region)` draws into two images at
 once, rasterizing once: (C, M, Y, A) and (K, K, K, A), premultiplied ink
 amounts, make a CMYK destination with alpha; `Paint.Second` is what goes
@@ -225,7 +232,9 @@ Saturation and Color, of the source for Luminosity).
   tiling of a viewer shows in a page.
 - **Rectangle clips** (91 % of real PDF clips) cost nothing per pixel;
   other clips are rasterized once into a mask that is never cleared as a
-  whole and keeps fully opaque runs as runs.
+  whole and keeps fully opaque runs as runs. A soft clip
+  (`ClipPathFeather`) blurs that mask in place with two sliding-window
+  passes of exact integer sums, allocating nothing after warm-up.
 - **Compositing** on premultiplied RGBA8 with SWAR arithmetic (four
   channels per 64-bit multiply, no divisions), memmove-speed opaque fills.
 - **Destination pre-touch**: scattered short strokes are bound by memory

@@ -44,6 +44,13 @@ var (
 // DefaultMaxClipDepth bounds the clip stack of a Canvas.
 const DefaultMaxClipDepth = 256
 
+// MaxClipFeather is the largest soft-clip radius accepted by
+// ClipPathFeather, in device pixels. A larger finite radius is clamped to
+// it: a box blur of radius r spans 2r+1 cells per axis, so the cap bounds
+// the masks a clip allocates and the pixels a tile renders beyond its
+// region.
+const MaxClipFeather = 64
+
 // Canvas draws paths onto a caller-owned *image.RGBA (premultiplied, as
 // image.RGBA always is). It combines the rasterizer, the stroker
 // and a clip stack, and maps one to one onto a display-list device:
@@ -89,11 +96,15 @@ type Canvas struct {
 	pair    pairBlitter
 
 	mread  maskBlitter
+	mreads []maskBlitter // one per chain mask, indexed by stack depth
 	frac   fracBlitter
 	scale  scaleBlitter
 	writer maskWriter
 	stack  []clipState
 	masks  []*clipMask
+	// maskSets holds the soft chains by stack depth, so repeated pushes of
+	// the same depth reuse the backing array and do not allocate.
+	maskSets [][]*clipMask
 	// overflow counts clips pushed beyond MaxClipDepth; they clip away
 	// everything (empty) without growing the stack.
 	overflow int
@@ -246,11 +257,23 @@ func (c *Canvas) top() *clipState {
 // Clip returns the device-space bounds of the current clip.
 func (c *Canvas) Clip() image.Rectangle { return c.top().bounds }
 
-// chain wraps b with the current clip's mask and border fractions.
+// chain wraps b with the current clip's masks and border fractions.
 func (c *Canvas) chain(st *clipState, b Blitter) Blitter {
 	if st.mask != nil {
+		// The hard clip's one baked mask reuses the single blitter.
 		c.mread.m, c.mread.next = st.mask, b
 		b = &c.mread
+	} else if len(st.masks) != 0 {
+		// Each soft-chain level gets its own blitter: wrapping from the
+		// innermost mask out, so the outermost masks first.
+		for len(c.mreads) <= len(c.stack) {
+			c.mreads = append(c.mreads, maskBlitter{})
+		}
+		for i := len(st.masks) - 1; i >= 0; i-- {
+			bl := &c.mreads[i]
+			bl.m, bl.next = st.masks[i], b
+			b = bl
+		}
 	}
 	if st.frac != noFrac {
 		c.frac.b, c.frac.f, c.frac.next = st.bounds, st.frac, b
@@ -419,7 +442,7 @@ func (c *Canvas) strokePaint(cs *clipState, paint *Paint, pr strokePrep) (Blitte
 // are mayOverlap and singleSegment of its path and style.
 func (c *Canvas) strokeFast(cs *clipState, b Blitter, paint *Paint, pr strokePrep, overlap, single bool) bool {
 	opaque := c.opaque(paint)
-	if pr.dense || !(opaque && (cs.mask == nil || !overlap) || single) {
+	if pr.dense || !(opaque && (!cs.hasMask() || !overlap) || single) {
 		return false
 	}
 	// Opaque: the analytic middle rows may be composited separately from
@@ -438,11 +461,12 @@ func (c *Canvas) strokeFast(cs *clipState, b Blitter, paint *Paint, pr strokePre
 		// The strip's rows would reach the compositor's blitter through
 		// the chain, which multiplies them by the mask, handed over with
 		// the strip, and scales the clip's fractional borders, which
-		// stripRows leaves to the chain.
+		// stripRows leaves to the chain. A strip carries one mask: with a
+		// soft chain the stroke falls back to the row blitters.
 		c.seg.strips, _ = c.compB.(StripBlitter)
-		c.seg.mask = cs.mask
+		c.seg.mask = cs.singleMask()
 	}
-	if cs.mask == nil && opaque && c.second == nil && c.comp == nil {
+	if !cs.hasMask() && opaque && c.second == nil && c.comp == nil {
 		c.seg.solid = &c.solid
 	}
 	c.seg.setBorder(cs, overlap)
@@ -601,7 +625,7 @@ func (c *Canvas) ClipRect(r Rect, m Matrix) {
 	}
 	c.tmp.Reset()
 	c.tmp.Rect(float32(r.X0), float32(r.Y0), float32(r.X1-r.X0), float32(r.Y1-r.Y0))
-	c.clipMask(&c.tmp, m, NonZero, nil)
+	c.clipMask(&c.tmp, m, NonZero, nil, 0)
 }
 
 // ClipPath intersects the clip with p under m. Rectangles ("re W n") take
@@ -613,7 +637,51 @@ func (c *Canvas) ClipPath(p *Path, m Matrix, rule FillRule) {
 		c.push(c.top().intersectRect(m.transformRect(r)))
 		return
 	}
-	c.clipMask(p, m, rule, nil)
+	c.clipMask(p, m, rule, nil, 0)
+}
+
+// ClipPathFeather intersects the clip with p under m and softens the edge:
+// the path's hard coverage is replaced by its normalized box blur of radius
+// radius device pixels (radius 1 averages the 3×3 neighbourhood), which is 1
+// well inside the path, ramps across the boundary and is 0 beyond radius
+// pixels outside it. The soft mask is then intersected with the current
+// clip, so nested clips, PopClip and tiled drawing behave as for ClipPath.
+//
+// radius 0, a negative or a non-finite radius is ClipPath exactly: a blur
+// needs a finite positive radius, so a NaN or infinite one takes the hard
+// edge rather than an undefined one. A finite radius above MaxClipFeather
+// is clamped to it, bounding the blur and the mask a tile renders beyond
+// its region. An empty path, or one whose blurred box cannot reach the
+// current clip, pushes a clip that draws nothing; the matching PopClip
+// stays balanced.
+func (c *Canvas) ClipPathFeather(p *Path, m Matrix, rule FillRule, radius float64) {
+	defer c.clipGuard(c.ClipDepth())
+	if !(radius > 0) { // NaN and everything non-positive take the hard path
+		c.ClipPath(p, m, rule)
+		return
+	}
+	if radius > MaxClipFeather {
+		radius = MaxClipFeather
+	}
+	r := int(radius + 0.5)
+	if r < 1 { // a tiny positive radius rounds to 0: the hard path
+		c.ClipPath(p, m, rule)
+		return
+	}
+	if p.Empty() {
+		// Nothing to blur: push the empty clip directly, keeping the stack
+		// balanced without allocating a mask.
+		c.push(clipState{})
+		return
+	}
+	if rc, ok := p.asRect(); ok && m.axisAligned() && m.finite() {
+		// A rectangle still becomes a mask when feathered: the blur needs
+		// the pixel coverage, unlike the exact geometric rectangle clip.
+		c.tmp.Reset()
+		c.tmp.Rect(float32(rc.X0), float32(rc.Y0), float32(rc.X1-rc.X0), float32(rc.Y1-rc.Y0))
+		p = &c.tmp
+	}
+	c.clipMask(p, m, rule, nil, r)
 }
 
 // ClipStroke intersects the clip with the area a stroke of p with style st
@@ -626,12 +694,13 @@ func (c *Canvas) ClipStroke(p *Path, m Matrix, st *StrokeStyle) {
 		c.push(clipState{})
 		return
 	}
-	c.clipMask(p, m, NonZero, st)
+	c.clipMask(p, m, NonZero, st, 0)
 }
 
 // clipMask pushes the clip of p filled with rule, or stroked with st if st
-// is not nil.
-func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
+// is not nil. feather, when positive, blurs the rasterized coverage by a
+// normalized box of that radius instead of clipping on its hard edge.
+func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle, feather int) {
 	cur := *c.top()
 	if c.full() || cur.bounds.Empty() || !m.finite() {
 		c.push(clipState{})
@@ -654,10 +723,32 @@ func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
 		c.push(clipState{})
 		return
 	}
-	ib := image.Rect(
+	box := image.Rect(
 		int(math.Floor(max(bb.X0, -lim))), int(math.Floor(max(bb.Y0, -lim))),
 		int(math.Ceil(min(bb.X1, lim))), int(math.Ceil(min(bb.Y1, lim))),
-	).Intersect(cur.bounds)
+	)
+	vis := box.Intersect(cur.bounds)
+	// The mask is rasterized over the box the blur can reach. For a soft
+	// clip that box extends beyond the current region: the pixels a tile
+	// draws need coverage from neighbours it does not own, so every tile
+	// renders the same halo instead of the tile edge cutting the blur. It
+	// stays within the coordinate limit and at most MaxClipFeather pixels
+	// past the current limit, which bounds the allocation.
+	ib := vis
+	if feather > 0 {
+		// The halo reaches feather pixels past the path box. Expand the box
+		// by the cap and clamp to the grown limit: the mask covers the halo
+		// everywhere both exist, and never more than MaxClipFeather pixels
+		// beyond the current limit. A tile the hard path box does not enter
+		// but the halo does still gets a mask, hence the box is expanded
+		// before intersecting the region, not gated on vis.
+		grow := image.Rect(
+			max(-lim, cur.lim.Min.X-MaxClipFeather), max(-lim, cur.lim.Min.Y-MaxClipFeather),
+			min(lim, cur.lim.Max.X+MaxClipFeather), min(lim, cur.lim.Max.Y+MaxClipFeather),
+		)
+		expanded := image.Rect(box.Min.X-feather, box.Min.Y-feather, box.Max.X+feather, box.Max.Y+feather)
+		ib = expanded.Intersect(grow)
+	}
 	if ib.Empty() {
 		c.push(clipState{})
 		return
@@ -671,8 +762,9 @@ func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
 	c.writer.m = mk
 	c.setClip(ib)
 	c.r.Reset()
-	// The mask holds the path's coverage times the enclosing masks; the
-	// rectangle clips stay exact in rect and are applied when drawing.
+	// The mask holds the path's coverage times the enclosing hard masks; the
+	// rectangle clips stay exact in rect and are applied when drawing. Soft
+	// masks are not baked: the blur's average must see the raw coverage.
 	var b Blitter = &c.writer
 	if st != nil {
 		if pr.dense {
@@ -688,14 +780,50 @@ func (c *Canvas) clipMask(p *Path, m Matrix, rule FillRule, st *StrokeStyle) {
 		c.r.AddPath(p, m)
 	}
 	c.checkBudget()
-	if cur.mask != nil {
-		c.mread.m, c.mread.next = cur.mask, b
-		b = &c.mread
+	if feather == 0 {
+		// Bake every enclosing mask into this one, each through its own
+		// blitter (one level reuses the canvas's single mask blitter).
+		for i, em := range cur.allMasks() {
+			var bl *maskBlitter
+			if i == 0 && cur.mask != nil {
+				bl = &c.mread
+			} else {
+				for len(c.mreads) <= i {
+					c.mreads = append(c.mreads, maskBlitter{})
+				}
+				bl = &c.mreads[i]
+			}
+			bl.m, bl.next = em, b
+			b = bl
+		}
 	}
 	c.r.Rasterize(rule, b)
+	if feather > 0 {
+		mk.feather(feather)
+	}
 	n := cur
-	n.mask = mk
-	n.lim = cur.lim.Intersect(ib)
+	if feather > 0 {
+		// Keep the soft chain: the new mask innermost, the enclosing ones
+		// outside it. The set is pooled by depth, so this allocates only
+		// the first time a depth is reached.
+		for len(c.maskSets) <= depth {
+			c.maskSets = append(c.maskSets, nil)
+		}
+		set := append(c.maskSets[depth][:0], cur.allMasks()...)
+		set = append(set, mk)
+		c.maskSets[depth] = set
+		n.mask = nil
+		n.masks = set
+		// The mask spans the halo beyond the region. lim stays the enclosing
+		// clips' hard limit (which may exclude the whole hard path box of a
+		// tile only the halo reaches); derive lets the mask's bounds within
+		// the region extend drawing to that tile's halo pixels.
+		n.lim = cur.lim
+	} else {
+		n.mask = mk
+		n.masks = nil
+		n.lim = cur.lim.Intersect(vis)
+	}
 	n.derive()
 	c.push(n)
 }

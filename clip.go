@@ -16,6 +16,9 @@ func div255(v uint32) uint32 {
 // right by the rasterizer; only [lo, hi) of each row is valid and everything
 // outside it is zero, so the mask is never cleared as a whole. [olo, ohi) is
 // a fully opaque interval per row: runs inside it stay runs.
+//
+// feather turns the hard coverage into a soft one in place; afterwards no row
+// has an opaque interval and every row the blur can reach is fully written.
 type clipMask struct {
 	bounds   image.Rectangle
 	stride   int
@@ -24,6 +27,11 @@ type clipMask struct {
 	olo, ohi []int32
 	gen      uint64   // maskGen when last reset
 	view     ClipMask // what a StripBlitter sees
+	// Scratch space for feather; its size follows bounds, so after warm-up
+	// a feather allocates nothing.
+	fh  []uint16 // exact horizontal window sums
+	flo []int32  // written span per row, like lo/hi but 0-based columns
+	fhi []int32
 }
 
 // maskGen numbers the masks made by all canvases, so that a mask's
@@ -50,6 +58,129 @@ func (m *clipMask) reset(b image.Rectangle) {
 	m.lo, m.hi, m.olo, m.ohi = m.lo[:h], m.hi[:h], m.olo[:h], m.ohi[:h]
 	clear(m.lo)
 	clear(m.hi)
+	clear(m.olo)
+	clear(m.ohi)
+}
+
+// feather replaces the hard path coverage with its normalized box blur of
+// radius r (r = 1 averages the 3×3 neighbourhood), zero outside the mask.
+// The horizontal sliding windows store their exact sums in 16-bit scratch
+// (at most k·255 < 33000 for k = 2r+1 ≤ 129); the vertical pass sums those
+// and divides once by k², so the result is the true mean of the (2r+1)²
+// samples rather than two rounded one-dimensional means. Every value is
+// continuous across the path boundary and 0 beyond r pixels of it. Vertical
+// sums stay within uint32 (k²·255 < 2²³).
+func (m *clipMask) feather(r int) {
+	if r <= 0 {
+		return
+	}
+	w, h := m.bounds.Dx(), m.bounds.Dy()
+	if w == 0 || h == 0 {
+		return
+	}
+	n := w * h
+	if cap(m.fh) < n {
+		m.fh = make([]uint16, n)
+	} else {
+		m.fh = m.fh[:n]
+	}
+	if cap(m.flo) < h {
+		m.flo = make([]int32, h)
+		m.fhi = make([]int32, h)
+	} else {
+		m.flo = m.flo[:h]
+		m.fhi = m.fhi[:h]
+	}
+	ox := m.bounds.Min.X
+	k := 2*r + 1
+	k2 := uint32(k * k)
+	// Columns the blur can make non-zero in any row: the written spans plus
+	// r cells on either side, clipped to the mask. The horizontal pass fills
+	// every one of them; fh elsewhere stays stale and is never read.
+	cleft, cright := w, 0
+	for row := 0; row < h; row++ {
+		lo := int(m.lo[row]) - ox
+		hi := int(m.hi[row]) - ox
+		if lo < hi {
+			cleft = min(cleft, max(0, lo-r))
+			cright = max(cright, min(w, hi+r))
+			m.flo[row], m.fhi[row] = int32(lo), int32(hi)
+		} else {
+			m.flo[row], m.fhi[row] = 0, 0
+		}
+	}
+	// Horizontal pass: exact window sum at every active column. Samples
+	// outside the row's written span count as zero — the backing bytes
+	// there are stale, not part of the mask.
+	if cleft < cright {
+		for row := 0; row < h; row++ {
+			lo := int(m.flo[row])
+			hi := int(m.fhi[row])
+			if lo >= hi {
+				continue
+			}
+			src := m.pix[row*m.stride : row*m.stride+w]
+			dst := m.fh[row*w : row*w+w]
+			var sum uint32
+			// Initial window for column cleft: [cleft-r, cleft+r).
+			for x := cleft - r; x < cleft+r; x++ {
+				if x >= lo && x < hi {
+					sum += uint32(src[x])
+				}
+			}
+			for x := cleft; x < cright; x++ {
+				if j := x + r; lo <= j && j < hi && j < w {
+					sum += uint32(src[j])
+				}
+				dst[x] = uint16(sum)
+				if j := x - r; lo <= j && j < hi && j >= 0 {
+					sum -= uint32(src[j])
+				}
+			}
+		}
+	}
+	// Vertical pass per active column, dividing once by the full window.
+	// Every entry of fh in [cleft, cright) is a real horizontal sum, zero
+	// in the halo included; rows above and below the mask are absent cells.
+	if cleft < cright {
+		for x := cleft; x < cright; x++ {
+			var sum uint32
+			for y := -r; y < r; y++ {
+				if y >= 0 && y < h {
+					sum += uint32(m.fh[y*w+x])
+				}
+			}
+			for y := 0; y < h; y++ {
+				if j := y + r; j < h {
+					sum += uint32(m.fh[j*w+x])
+				}
+				m.pix[y*m.stride+x] = uint8((sum + k2/2) / k2)
+				if j := y - r; j >= 0 {
+					sum -= uint32(m.fh[j*w+x])
+				}
+			}
+		}
+	}
+	// Support of the result: a row's blur reaches r rows up and down, and r
+	// columns beyond the horizontal support of any of them.
+	for row := 0; row < h; row++ {
+		top, bot := max(0, row-r), min(h, row+r+1)
+		lo, hi := w, 0
+		for y := top; y < bot; y++ {
+			if m.flo[y] < m.fhi[y] {
+				lo = min(lo, int(m.flo[y]))
+				hi = max(hi, int(m.fhi[y]))
+			}
+		}
+		if lo >= hi {
+			m.lo[row], m.hi[row] = 0, 0
+			continue
+		}
+		m.lo[row] = int32(max(0, lo-r) + ox)
+		m.hi[row] = int32(min(w, hi+r) + ox)
+	}
+	// Nothing is guaranteed opaque after a blur; the fast paths must read
+	// every byte of the mask.
 	clear(m.olo)
 	clear(m.ohi)
 }
@@ -336,19 +467,52 @@ func (b *fracBlitter) BlitCoverage(y, x int, cov []uint8) {
 // two disjoint rectangles inside one pixel, therefore gives the geometric
 // result instead of a product of coverages. Masks never contain rectangle
 // coverage; they are combined with it when drawing.
+//
+// A path clip either bakes every enclosing mask into its own (mask): the
+// hard clips' cumulative result, or keeps the whole chain of masks separate
+// (masks). A soft clip (Canvas.ClipPathFeather) can never bake, because its
+// blur is a linear average that multiplying first would change, so soft
+// levels and the hard clips below them stay separate masks and intersect by
+// multiplication when drawing.
 type clipState struct {
 	bounds image.Rectangle // pixels that can be touched
 	rect   Rect            // exact intersection of all rectangle clips
 	lim    image.Rectangle // integer limit from the region and masks
+	region image.Rectangle // the canvas region: destination pixels it owns
 	frac   [4]uint8        // coverage of rect in the border column/row: left, top, right, bottom
-	mask   *clipMask
+	mask   *clipMask       // hard clip: every enclosing mask baked in
+	masks  []*clipMask     // soft chain: outer to inner, when mask is nil
+}
+
+// hasMask reports whether the level carries any pixel mask.
+func (s *clipState) hasMask() bool { return s.mask != nil || len(s.masks) != 0 }
+
+// allMasks returns the level's masks, outer to inner.
+func (s *clipState) allMasks() []*clipMask {
+	if s.mask != nil {
+		return []*clipMask{s.mask}
+	}
+	return s.masks
+}
+
+// singleMask returns the level's one mask, or nil when it has none or more
+// than one: a strip carries a single mask, so multi-mask levels take rows.
+func (s *clipState) singleMask() *clipMask {
+	if s.mask != nil {
+		return s.mask
+	}
+	if len(s.masks) == 1 {
+		return s.masks[0]
+	}
+	return nil
 }
 
 // newClipState starts a clip stack for region.
 func newClipState(region image.Rectangle) clipState {
 	s := clipState{
-		rect: Rect{float64(region.Min.X), float64(region.Min.Y), float64(region.Max.X), float64(region.Max.Y)},
-		lim:  region,
+		rect:   Rect{float64(region.Min.X), float64(region.Min.Y), float64(region.Max.X), float64(region.Max.Y)},
+		lim:    region,
+		region: region,
 	}
 	s.derive()
 	return s
@@ -364,6 +528,22 @@ func (s *clipState) derive() {
 	x0, x1, fl, fr := rectSpan(s.rect.X0, s.rect.X1)
 	y0, y1, ft, fb := rectSpan(s.rect.Y0, s.rect.Y1)
 	s.bounds = s.lim.Intersect(image.Rect(x0, y0, x1, y1))
+	// Only a soft chain stores a halo beyond lim. Its masks extend the draw
+	// range over the region, whose pixels the destination blitter owns:
+	// outside the region the halo is still read for coverage but never
+	// written. Hard clips (s.mask) keep exactly the original bounds, so a
+	// hard clip's output is byte-for-byte unchanged.
+	if len(s.masks) != 0 {
+		own := s.region
+		if own.Empty() {
+			own = s.lim
+		}
+		for _, mk := range s.masks {
+			if b := mk.bounds.Intersect(own); !b.Empty() {
+				s.bounds = s.bounds.Union(b)
+			}
+		}
+	}
 	if s.bounds.Empty() {
 		s.bounds = image.Rectangle{}
 		return

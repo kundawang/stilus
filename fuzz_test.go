@@ -1,6 +1,7 @@
 package stilus
 
 import (
+	"bytes"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -103,6 +104,89 @@ func FuzzStroke(f *testing.F) {
 		c.Fill(p, m, EvenOdd, paint)
 		if err := c.Err(); err != nil && err != ErrEdgeBudget && err != ErrDashBudget {
 			t.Fatal(err)
+		}
+	})
+}
+
+// FuzzClipFeather drives ClipPathFeather on arbitrary paths, matrices and
+// radii (including NaN, infinities and radii past the cap), once and in
+// tiles: the two must never panic and must agree byte for byte.
+func FuzzClipFeather(f *testing.F) {
+	// Two-argument corpus: the path bytes and a radius.
+	le := func(vs ...float32) []byte {
+		var b []byte
+		for _, v := range vs {
+			b = binary.LittleEndian.AppendUint32(b, math.Float32bits(v))
+		}
+		return b
+	}
+	path := append(le(1, 0, 0, 1, 0, 0), append([]byte{0}, le(3, 3)...)...)
+	f.Add(path, 1.0)
+	f.Add(append(path, 3, 0), 3.5)
+	f.Add(path, math.NaN())
+	f.Add(path, math.Inf(1))
+	f.Add(path, -7.0)
+	f.Fuzz(func(t *testing.T, data []byte, radius float64) {
+		p, m := pathFromBytes(data)
+		// The per-tile exactness guarantee holds for finite transforms whose
+		// mapped coordinates stay inside the rasterizer's analytic limit.
+		// Beyond it a clip is deliberately lossy on every path, so keep the
+		// fuzz in the domain the contract covers; the explicit NaN radius
+		// seed still exercises non-finite radii.
+		bounded := m.finite()
+		for _, v := range m {
+			if math.Abs(v) > 1e6 {
+				bounded = false
+			}
+		}
+		// Path coordinates must likewise stay inside the analytic limit; a
+		// point beyond it is the same out-of-contract case as a huge matrix.
+		for _, q := range p.Points {
+			if math.Abs(float64(q.X)) > 1e6 || math.Abs(float64(q.Y)) > 1e6 {
+				bounded = false
+			}
+		}
+		if !bounded {
+			return
+		}
+		box := image.Rect(-3, 2, 37, 29)
+		var full Path
+		full.Rect(-20, -20, 80, 80)
+		// Keep every derived radius finite: the engine maps a non-finite
+		// radius to the hard path itself, which the explicit NaN seed covers.
+		r2 := math.Abs(radius)
+		if math.IsNaN(radius) {
+			r2 = 1
+		}
+		draw := func(dst *image.RGBA, region image.Rectangle) {
+			c := NewCanvas(dst)
+			c.Reset(dst, region)
+			c.ClipPathFeather(p, m, NonZero, radius)
+			c.ClipPathFeather(p, m, EvenOdd, r2)
+			c.Fill(&full, Identity, NonZero, &Paint{Color: color.RGBA{10, 20, 30, 200}})
+			c.PopClip()
+			c.PopClip()
+			if err := c.Err(); err != nil && err != ErrEdgeBudget && err != ErrClipDepth {
+				t.Fatal(err)
+			}
+		}
+		want := image.NewRGBA(box)
+		draw(want, box)
+		for _, cut := range []image.Point{
+			{box.Dx(), 13}, // bands
+			{15, box.Dy()}, // columns
+			{14, 12},       // tiles
+		} {
+			got := image.NewRGBA(box)
+			for y := box.Min.Y; y < box.Max.Y; y += cut.Y {
+				for x := box.Min.X; x < box.Max.X; x += cut.X {
+					tile := image.Rect(x, y, x+cut.X, y+cut.Y).Intersect(box)
+					draw(got, tile)
+				}
+			}
+			if !bytes.Equal(got.Pix, want.Pix) {
+				t.Fatalf("tiling %v differs, radius %v", cut, radius)
+			}
 		}
 	})
 }
