@@ -23,6 +23,10 @@ type Sampler struct {
 	// wrap says that p repeats in both directions with its size as
 	// period, rather than its edge pixels.
 	wrap bool
+	// border says that a coordinate outside the plane reads borderColor
+	// instead of an edge pixel; mutually exclusive with wrap.
+	border      bool
+	borderColor uint32 // premultiplied, in PackRGBA layout
 	// fu and fv step the coordinates of a periodic texture along rows.
 	fu, fv fixedAxis
 	// levels says that p is indexed and its colours are levels of alpha
@@ -73,6 +77,23 @@ func (s *Sampler) Setup(t *Texture, toDevice Matrix, smooth bool) bool {
 // Textures of 2^30 pixels or more along an axis cannot be repeated.
 func (s *Sampler) SetupWrap(t *Texture, toDevice Matrix, smooth bool) bool {
 	return s.setup(t, toDevice, smooth, true)
+}
+
+// SetupBorder is Setup for a texture whose outside reads the premultiplied
+// colour border (PackRGBA layout) instead of its edge pixels. A nearest
+// sample wholly outside the plane is border; a bilinear sample mixes each
+// of the four neighbouring texels with border by its four-neighbour
+// weight, so that the blend crosses the edge by half a pixel. Everything
+// else is as Setup: the same mip levels, smoothness and coordinates.
+func (s *Sampler) SetupBorder(t *Texture, toDevice Matrix, smooth bool, border uint32) bool {
+	if !s.setup(t, toDevice, smooth, false) {
+		return false
+	}
+	s.border, s.borderColor = true, border
+	// The unit-copy and nearest-cached paths repeat edge pixels, so they
+	// cannot serve a constant border.
+	s.unit, s.cached, s.rows = false, false, false
+	return true
 }
 
 func (s *Sampler) setup(t *Texture, toDevice Matrix, smooth, wrap bool) bool {
@@ -209,10 +230,15 @@ func (s *Sampler) Release() { s.p = nil }
 // pixel's coordinates are computed from its own position rather than
 // accumulated along the span, so that a pixel samples the same texel
 // whichever band, tile or span it is drawn in. Outside the texture the
-// edge pixels repeat, or with SetupWrap the texture itself.
+// edge pixels repeat, or with SetupWrap the texture itself, or with
+// SetupBorder the constant border colour.
 func (s *Sampler) Sample(y, x int, dst []uint32) {
 	if s.wrap {
 		s.sampleWrap(y, x, dst)
+		return
+	}
+	if s.border {
+		s.sampleBorder(y, x, dst)
 		return
 	}
 	p, m := s.p, &s.m
@@ -342,6 +368,56 @@ func (s *Sampler) Sample(y, x int, dst []uint32) {
 	}
 }
 
+// sampleBorder is Sample for a texture whose outside is a constant
+// colour. Coordinates are taken from each pixel's own position as in
+// Sample; nearest sampling reads borderColor where the texel would be
+// outside the plane, and bilinear sampling gives every out-of-plane
+// neighbour the border colour and its four-neighbour weight.
+func (s *Sampler) sampleBorder(y, x int, dst []uint32) {
+	p, m, border := s.p, &s.m, s.borderColor
+	u0, v0 := s.origin(y)
+	du, dv := m[0], m[1]
+	for i := range dst {
+		fx := float64(x + i)
+		u, v := u0+du*fx, v0+dv*fx
+		if !s.bilinear {
+			ix, iy := borderIndex(u, p.W), borderIndex(v, p.H)
+			if ix < 0 || iy < 0 {
+				dst[i] = border
+				continue
+			}
+			dst[i] = p.At(ix, iy)
+			continue
+		}
+		x0, x1, wx0, wx1, ox0, ox1 := splitBorder(u-0.5, p.W)
+		y0, y1, wy0, wy1, oy0, oy1 := splitBorder(v-0.5, p.H)
+		// A tap off either axis is the border colour; each tap keeps the
+		// weight its centre would have had inside the plane. Staged lerp
+		// merges taps that name the same centre (a one-texel plane) by the
+		// a == b shortcut, leaving the border its own weight.
+		c00, c01, c10, c11 := border, border, border, border
+		if !oy0 {
+			if !ox0 {
+				c00 = p.At(x0, y0)
+			}
+			if !ox1 {
+				c01 = p.At(x1, y0)
+			}
+		}
+		if !oy1 {
+			if !ox0 {
+				c10 = p.At(x0, y1)
+			}
+			if !ox1 {
+				c11 = p.At(x1, y1)
+			}
+		}
+		a := mixWeight(c00, c01, wx0, wx1)
+		b := mixWeight(c10, c11, wx0, wx1)
+		dst[i] = mixWeight(a, b, wy0, wy1)
+	}
+}
+
 // sampleUnit sets dst[i] to row[off+i], repeating the edge pixels
 // outside the row: the nearest texels of a translation by whole pixels,
 // for which u = off+i+0.5.
@@ -413,6 +489,16 @@ func clampIndex(u float64, n int) int {
 	return int(u)
 }
 
+// borderIndex is clampIndex for a constant border: the pixel of [0, n)
+// that u falls in, or -1 when u is outside [0, n) (NaN and -Inf count as
+// outside, +Inf does not index a pixel either).
+func borderIndex(u float64, n int) int {
+	if !(u >= 0) || u >= float64(n) {
+		return -1
+	}
+	return int(u)
+}
+
 // split returns the pixels on either side of u, clamped to [0, n), and
 // the weight of the second in 1/256.
 func split(u float64, n int) (i0, i1 int, t uint32) {
@@ -424,6 +510,75 @@ func split(u float64, n int) (i0, i1 int, t uint32) {
 	}
 	i := int(u)
 	return i, i + 1, uint32((u - float64(i)) * 256)
+}
+
+// splitBorder is split for a constant border. The bilinear centres around
+// u are lo = floor(u), weight 1-fraction (slot 0), and hi = lo+1, weight
+// fraction (slot 1). A centre whose index is in [0, n) names that texel;
+// a centre outside it is read as the border colour. On an integer the two
+// centres coincide and one has zero weight, so a centre at or past an edge
+// resolves to the border without a fold-back. i0, i1 hold a clamped
+// placeholder for border slots, never read while the out mark is set. The
+// staged mix in sampleBorder gives a corner the product of the two axes'
+// texel weights; the blend crosses each edge by half a pixel. NaN and
+// infinities are wholly outside.
+func splitBorder(u float64, n int) (i0, i1 int, w0, w1 uint32, out0, out1 bool) {
+	if math.IsNaN(u) || math.IsInf(u, 0) {
+		return 0, 0, 0, 256, true, true
+	}
+	lo := math.Floor(u)
+	t := uint32((u - lo) * 256)
+	if t > 255 {
+		t = 255
+	}
+	if t == 0 {
+		// On a centre the two bilinear neighbours coincide there and the
+		// second slot has zero weight (always border). The full-weight
+		// slot reads a texel only when the centre is inside the plane;
+		// any centre at or past an edge is the border colour.
+		ic := int(lo)
+		in := ic >= 0 && ic < n
+		c := ic
+		if !in {
+			c = clampBorder(ic, n)
+		}
+		return c, c, 256, 0, !in, true
+	}
+	ic0, ic1 := int(lo), int(lo)+1
+	in0 := ic0 >= 0 && ic0 < n
+	in1 := ic1 >= 0 && ic1 < n
+	// Keep an in-plane centre's own index; only an outside centre takes a
+	// placeholder clamped to its edge, which is never read while marked.
+	i0, i1 = ic0, ic1
+	if !in0 {
+		i0 = clampBorder(ic0, n)
+	}
+	if !in1 {
+		i1 = clampBorder(ic1, n)
+	}
+	return i0, i1, 256 - t, t, !in0, !in1
+}
+
+// clampBorder maps an outside centre index to its edge texel.
+func clampBorder(i, n int) int {
+	if i < 0 {
+		return 0
+	}
+	return n - 1
+}
+
+// mixWeight mixes two premultiplied pixels channel-wise with explicit
+// weights that sum to 256: a·w0 + b·w1 over 256, truncated. It is lerp
+// written with the first weight, so the scale never exceeds 255 and the
+// packed lanes cannot overflow.
+func mixWeight(a, b, w0, w1 uint32) uint32 {
+	if a == b {
+		return a
+	}
+	s := w1 // weight of b; w0 + w1 == 256
+	rb := ((a&0x00ff00ff)*(256-s) + (b&0x00ff00ff)*s) >> 8 & 0x00ff00ff
+	ag := ((a>>8&0x00ff00ff)*(256-s) + (b>>8&0x00ff00ff)*s) & 0xff00ff00
+	return rb | ag
 }
 
 // lerp mixes two premultiplied pixels channel-wise: a·(256-t)/256 +
@@ -491,10 +646,27 @@ func (s *ImageShader) SetImageWrap(t *Texture, toDevice Matrix, smooth bool, alp
 	return s.hasCol
 }
 
+// SetImageBorder is SetImage for a texture whose outside reads the
+// premultiplied border colour (see Sampler.SetupBorder): a decal that
+// disappears past its own shape.
+func (s *ImageShader) SetImageBorder(t *Texture, toDevice Matrix, smooth bool, alpha uint8, border uint32) bool {
+	s.alpha = uint32(alpha)
+	s.hasCol = s.col.SetupBorder(t, toDevice, smooth, border)
+	return s.hasCol
+}
+
 // SetMaskWrap is SetMask for a repeating mask texture: with SetColor, the
 // stencil tile of an uncoloured pattern.
 func (s *ImageShader) SetMaskWrap(t *Texture, toDevice Matrix, smooth bool) bool {
 	s.hasMask = s.mask.SetupWrap(t, toDevice, smooth)
+	return s.hasMask
+}
+
+// SetMaskBorder is SetMask for a mask texture whose outside reads border
+// (see Sampler.SetupBorder): the stencil of a decal whose mask stops at
+// its shape.
+func (s *ImageShader) SetMaskBorder(t *Texture, toDevice Matrix, smooth bool, border uint32) bool {
+	s.hasMask = s.mask.SetupBorder(t, toDevice, smooth, border)
 	return s.hasMask
 }
 
@@ -505,7 +677,7 @@ func (s *ImageShader) SetMaskWrap(t *Texture, toDevice Matrix, smooth bool) bool
 // the nearest pixel along the device axes is its expanded row.
 func (s *ImageShader) srcRow(y, x, n int) ([]uint32, uint32, bool) {
 	c := &s.col
-	if !s.hasCol || s.hasMask {
+	if !s.hasCol || s.hasMask || c.border {
 		return nil, 0, false
 	}
 	if c.rows {
@@ -537,7 +709,7 @@ func (s *ImageShader) srcRow(y, x, n int) ([]uint32, uint32, bool) {
 // opaqueSpan implements opaqueSource: an opaque texture at full alpha,
 // without a mask, read from memory other than d.
 func (s *ImageShader) opaqueSpan(d []uint32) bool {
-	return s.hasCol && !s.hasMask && s.alpha == 255 && s.col.opaque && !s.col.p.overlaps(d)
+	return s.hasCol && !s.hasMask && !s.col.border && s.alpha == 255 && s.col.opaque && !s.col.p.overlaps(d)
 }
 
 // ShadeSpan implements Shader.
@@ -607,12 +779,21 @@ func (s *ImageShader) ShadeSpan(y, x int, dst []uint32) {
 // v first for axis-aligned samplers; the order moves a channel by at most
 // 1). With Wrap, the plane repeats with its size as period: coordinates
 // are reduced modulo W and H (in 32.32 fixed point along a row) and
-// bilinear pairs at the border take the opposite edge.
+// bilinear pairs at the border take the opposite edge. With Border, a
+// coordinate outside the plane reads the premultiplied BorderColor
+// instead: nearest sampling reads it wholly outside, bilinear sampling
+// mixes each out-of-plane neighbour with it by the four-neighbour weight
+// splitBorder gives. Wrap and Border are mutually exclusive; without
+// either, the edge pixels repeat.
 type SamplerForm struct {
 	Plane    *Plane // the mip level sampled; shared, must not be changed
 	Inv      Matrix
 	Bilinear bool
 	Wrap     bool
+	Border   bool
+	// BorderColor is the premultiplied colour read outside the plane, in
+	// PackRGBA layout, when Border is set.
+	BorderColor uint32
 }
 
 // Form returns what the sampler reads, and false when it is not set up.
@@ -620,7 +801,14 @@ func (s *Sampler) Form() (SamplerForm, bool) {
 	if s.p == nil {
 		return SamplerForm{}, false
 	}
-	return SamplerForm{Plane: s.p, Inv: s.m, Bilinear: s.bilinear, Wrap: s.wrap}, true
+	return SamplerForm{
+		Plane:       s.p,
+		Inv:         s.m,
+		Bilinear:    s.bilinear,
+		Wrap:        s.wrap,
+		Border:      s.border,
+		BorderColor: s.borderColor,
+	}, true
 }
 
 // ImageForm describes an ImageShader for a renderer that samples itself.

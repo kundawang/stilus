@@ -360,6 +360,74 @@ fn texSplit(u: f32, n: u32, wrap: bool) -> vec3<u32> {
     return vec3<u32>(i, i + 1u, u32((u - f32(i)) * 256.0));
 }
 
+// borderIndex is texIndex for a constant border: the pixel of [0, n) that
+// u falls in in x, with out saying u is outside and the border colour is
+// to be read instead (NaN counts as outside).
+fn borderIndex(u: f32, n: u32) -> vec2<u32> {
+    if (!(u >= 0.0) || u >= f32(n)) {
+        return vec2<u32>(0u, 1u);
+    }
+    return vec2<u32>(u32(u), 0u);
+}
+
+// mix8 mixes two colours channel-wise with explicit weights w0, w1 that
+// sum to 256: stilus's mixWeight. It scales by w1 alone, the lerp form,
+// so a packed lane cannot overflow.
+fn mix8(a: u32, b: u32, w0: u32, w1: u32) -> u32 {
+    if (a == b) {
+        return a;
+    }
+    let s = w1;
+    var m = 0u;
+    for (var ch = 0u; ch < 32u; ch = ch + 8u) {
+        m = m | ((((a >> ch) & 255u) * (256u - s) + ((b >> ch) & 255u) * s) >> 8u << ch);
+    }
+    return m;
+}
+
+// BorderSplit is one axis of a constant-border bilinear sample: c0 and
+// c1 are the lower and upper centres' texel indices (a clamped
+// placeholder when marked outside), w0 and w1 their weights in 1/256,
+// and marks the out-of-plane bits (1 lower, 2 upper).
+struct BorderSplit {
+    c0: u32,
+    c1: u32,
+    w0: u32,
+    w1: u32,
+    marks: u32,
+};
+
+// borderSplit is texSplit for a constant border, matching stilus's
+// splitBorder. On an integer centre the neighbours coincide and the
+// zero-weight slot is border. NaN and infinities are both border.
+fn borderSplit(u: f32, n: u32) -> BorderSplit {
+    // A NaN (u != u) or non-finite coordinate is wholly outside: both
+    // taps are border. Finite texture coordinates are far below 1e30.
+    if (u != u || u > 1e30 || u < -1e30) {
+        return BorderSplit(0u, 0u, 0u, 256u, 3u);
+    }
+    let fl = floor(u);
+    let t = min(u32((u - fl) * 256.0), 255u);
+    let last = i32(n) - 1;
+    if (t == 0u) {
+        // The neighbours coincide; the zero-weight second slot is border,
+        // and the full-weight slot is a texel only inside the plane.
+        let ic = i32(fl);
+        let inside = ic >= 0 && ic <= last;
+        let c = u32(select(clamp(ic, 0, last), ic, inside));
+        return BorderSplit(c, c, 256u, 0u, select(1u, 0u, inside) | 2u);
+    }
+    let i0 = i32(fl);
+    let i1 = i0 + 1;
+    let in0 = i0 >= 0 && i0 <= last;
+    let in1 = i1 >= 0 && i1 <= last;
+    let c0 = u32(select(clamp(i0, 0, last), i0, in0));
+    let c1 = u32(select(clamp(i1, 0, last), i1, in1));
+    let out0 = select(1u, 0u, in0);
+    let out1 = select(2u, 0u, in1);
+    return BorderSplit(c0, c1, 256u - t, t, out0 | out1);
+}
+
 // sampleAt reads the sampler at q of an image record at pixel centre p.
 fn sampleAt(q: u32, p: vec2<f32>) -> u32 {
     let off = words[q];
@@ -371,8 +439,50 @@ fn sampleAt(q: u32, p: vec2<f32>) -> u32 {
     var u = wf(q + 10u) + wf(q + 4u) * dx + wf(q + 6u) * dy;
     var v = wf(q + 11u) + wf(q + 5u) * dx + wf(q + 7u) * dy;
     let wrap = (fl & 2u) != 0u;
+    let border = (fl & 4u) != 0u;
     if ((fl & 1u) == 0u) {
+        if (border) {
+            let bx = borderIndex(u, w);
+            let by = borderIndex(v, h);
+            if (bx.y != 0u || by.y != 0u) {
+                return words[q + 12u];
+            }
+            return store[off + by.x * w + bx.x];
+        }
         return store[off + texIndex(v, h, wrap) * w + texIndex(u, w, wrap)];
+    }
+    if (border) {
+        let bc = words[q + 12u];
+        let sx = borderSplit(u - 0.5, w);
+        let sy = borderSplit(v - 0.5, h);
+        let r0 = off + sy.c0 * w;
+        let r1 = off + sy.c1 * w;
+        // A tap off either axis is the border colour, weighted as split
+        // gives it; equal colours merge through mix8's shortcut, which
+        // shares a one-texel plane's centre between its two slots.
+        var c00 = bc;
+        var c01 = bc;
+        var c10 = bc;
+        var c11 = bc;
+        if ((sy.marks & 1u) == 0u) {
+            if ((sx.marks & 1u) == 0u) {
+                c00 = store[r0 + sx.c0];
+            }
+            if ((sx.marks & 2u) == 0u) {
+                c01 = store[r0 + sx.c1];
+            }
+        }
+        if ((sy.marks & 2u) == 0u) {
+            if ((sx.marks & 1u) == 0u) {
+                c10 = store[r1 + sx.c0];
+            }
+            if ((sx.marks & 2u) == 0u) {
+                c11 = store[r1 + sx.c1];
+            }
+        }
+        let a = mix8(c00, c01, sx.w0, sx.w1);
+        let b = mix8(c10, c11, sx.w0, sx.w1);
+        return mix8(a, b, sy.w0, sy.w1);
     }
     let sx = texSplit(u - 0.5, w, wrap);
     let sy = texSplit(v - 0.5, h, wrap);
@@ -396,7 +506,7 @@ fn imageColor(r: u32, p: vec2<f32>) -> vec4<f32> {
         }
     }
     if ((flags & 2u) != 0u) {
-        let a = sampleAt(r + 15u, p) & 255u;
+        let a = sampleAt(r + 16u, p) & 255u;
         if (a == 0u) {
             c = 0u;
         } else if (a != 255u) {

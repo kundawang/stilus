@@ -14,10 +14,11 @@ import (
 //	0       imageKind | imgHas | imgMask
 //	1       Color, premultiplied RGBA8, R in the low byte
 //	2       Alpha
-//	3…14    the image's sampler, 15…26 the mask's:
-//	        plane offset (words, in the store), W, H, flags (smpBilinear, smpWrap),
-//	        float32 Inv[0…3], int32 origin x, y, float32 u, v at the
-//	        origin's centre (reduced modulo W, H when repeating)
+//	3…15    the image's sampler, 16…28 the mask's:
+//	        plane offset (words, in the store), W, H, flags (smpBilinear, smpWrap,
+//	        smpBorder), float32 Inv[0…3], int32 origin x, y, float32 u, v at the
+//	        origin's centre (reduced modulo W, H when repeating), the premultiplied
+//	        border colour when smpBorder
 //
 // A sampler computes (u, v) at a pixel from the origin's, plus Inv's
 // linear part times the pixel's integer distance from the origin, so that
@@ -35,8 +36,9 @@ const (
 
 	smpBilinear = 1 << 0
 	smpWrap     = 1 << 1
+	smpBorder   = 1 << 2
 
-	samplerWords = 12
+	samplerWords = 13
 	imageWords   = 3 + 2*samplerWords
 )
 
@@ -239,8 +241,9 @@ func (t *Target) imageRecord(r []byte, f *stilus.ImageForm, x, y int) []byte {
 
 // appendSampler appends the block of sampler s, its plane at word off in
 // the store, with its origin at pixel (x, y): plane offset, W, H, flags
-// (smpBilinear, smpWrap), float32 Inv[0…3], int32 x, y, float32 u, v at
-// the origin's centre, reduced modulo W, H when repeating.
+// (smpBilinear, smpWrap, smpBorder), float32 Inv[0…3], int32 x, y,
+// float32 u, v at the origin's centre, reduced modulo W, H when
+// repeating, and the premultiplied border colour when smpBorder.
 func appendSampler(r []byte, s *stilus.SamplerForm, off, x, y int) []byte {
 	put := func(v uint32) { r = binary.LittleEndian.AppendUint32(r, v) }
 	p, m := s.Plane, s.Inv
@@ -250,6 +253,9 @@ func appendSampler(r []byte, s *stilus.SamplerForm, off, x, y int) []byte {
 	}
 	if s.Wrap {
 		fl |= smpWrap
+	}
+	if s.Border {
+		fl |= smpBorder
 	}
 	fx, fy := float64(x)+0.5, float64(y)+0.5
 	u, v := m[0]*fx+m[2]*fy+m[4], m[1]*fx+m[3]*fy+m[5]
@@ -268,5 +274,6 @@ func appendSampler(r []byte, s *stilus.SamplerForm, off, x, y int) []byte {
 	put(uint32(int32(y)))
 	put(math.Float32bits(float32(u)))
 	put(math.Float32bits(float32(v)))
+	put(rgba(s.BorderColor))
 	return r
 }

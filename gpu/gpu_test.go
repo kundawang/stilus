@@ -529,6 +529,79 @@ func TestImages(t *testing.T) {
 	}
 }
 
+// TestImageBorder draws constant-border decals the GPU samples: a 1×1
+// red texture and a multi-texel one, nearest and bilinear, with a
+// transparent and a coloured border, against the canvas's bytes. Pixels
+// past the half-pixel blend band must be the border colour exactly.
+func TestImageBorder(t *testing.T) {
+	d := device(t)
+	const w, h = 160, 120
+	tg, err := d.NewTarget(w, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tg.Close()
+	want := image.NewRGBA(image.Rect(0, 0, w, h))
+	got := image.NewRGBA(want.Rect)
+	one := stilus.NewTexture(stilus.Plane{
+		Kind: stilus.PlaneRGBA, W: 1, H: 1, Stride: 1,
+		Pix32: []uint32{stilus.PackRGBA(color.RGBA{255, 0, 0, 255})},
+	})
+	const n = 8
+	pix := make([]uint32, n*n)
+	for y := range n {
+		for x := range n {
+			pix[y*n+x] = stilus.PackRGBA(color.RGBA{uint8(x * 30), uint8(y * 30), 90, 255})
+		}
+	}
+	many := stilus.NewTexture(stilus.Plane{Kind: stilus.PlaneRGBA, W: n, H: n, Stride: n, Pix32: pix})
+	bcol := stilus.PackRGBA(color.RGBA{0, 40, 80, 128})
+	shaders := make([]*stilus.ImageShader, 8)
+	for i := range shaders {
+		tex := []*stilus.Texture{one, many}[i%2]
+		x, y := float64(8+(i%4)*38), float64(8+(i/4)*58)
+		// Half-pixel offsets land device centres in the bilinear band.
+		m := stilus.Scale(3, 3).Mul(stilus.Translate(-0.5, -0.5)).Mul(stilus.Translate(x, y))
+		sh := &stilus.ImageShader{}
+		border := []uint32{0, bcol}[i/4]
+		if !sh.SetImageBorder(tex, m, i%2 == 1, 255, border) {
+			t.Fatal("SetImageBorder failed")
+		}
+		shaders[i] = sh
+	}
+	ops := func(c *stilus.Canvas) {
+		for i, sh := range shaders {
+			var r stilus.Path
+			x, y := float32(8+(i%4)*38-6), float32(8+(i/4)*58-6)
+			r.Rect(x, y, 40, 40)
+			c.Fill(&r, stilus.Identity, stilus.NonZero, &stilus.Paint{Shader: sh})
+		}
+	}
+	fill(want, white)
+	c := stilus.NewCanvas(want)
+	ops(c)
+	tg.Clear(white)
+	c.ResetCompositor(tg, tg.Bounds())
+	ops(c)
+	if err := tg.ReadRGBA(got); err != nil {
+		t.Fatal(err)
+	}
+	mx, mean := deviation(want.Pix, got.Pix)
+	off := 0
+	for y := range h {
+		for x := range w {
+			a, b := want.RGBAAt(x, y), got.RGBAAt(x, y)
+			if max(absd(a.R, b.R), absd(a.G, b.G), absd(a.B, b.B), absd(a.A, b.A)) > 2 {
+				off++
+			}
+		}
+	}
+	t.Logf("max %d/255, mean %.4f/255, %d pixels beyond 2/255", mx, mean, off)
+	if off > w*h/500 || mean > 0.1 {
+		t.Errorf("deviation max %d/255, mean %.4f/255, %d pixels beyond 2/255", mx, mean, off)
+	}
+}
+
 // TestMeshes draws Gouraud meshes the GPU shades: vertex colours and ramp
 // parameters, overlapping, flat and thin triangles, translucent, as fills,
 // as strokes and within a mask, against the canvas's bytes.
