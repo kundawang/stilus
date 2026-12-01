@@ -71,8 +71,26 @@ type MeshShader struct {
 	Alpha uint8
 
 	tris []meshTri
-	box  []meshBox // the rows and columns of tris, to skip them quickly
+	all  []int32 // the ids of tris, which Set keeps in order
 	ramp Ramp
+	meshIndex
+	ok  bool
+	gen uint64 // meshGen at the last Set
+}
+
+// meshGen numbers the Sets of all mesh shaders, so that a shader's
+// generation names its triangles.
+var meshGen atomic.Uint64
+
+// meshBox is a triangle's rows [r0, r1) and columns [c0, c1).
+type meshBox struct{ r0, r1, c0, c1 int32 }
+
+// meshIndex finds the triangles that can paint a row segment: MeshShader
+// and MeshImage both keep the triangles they paint, in stream order, so
+// that the last one that covers a pixel wins. The triangles are indexed
+// by their position in that list, which is also the position of their
+// bounds in box.
+type meshIndex struct {
 	// A uniform grid of buckets of 2^shift device pixels a side from
 	// (gx0, gy0), gw × gh of them, lists the triangles whose bounds touch
 	// each bucket in stream order, for narrow spans; bands of 2^bandShift
@@ -85,16 +103,8 @@ type MeshShader struct {
 	r1, c1    int // the end of the rows and columns of all triangles
 	grid      meshBins
 	band      meshBins
-	ok        bool
-	gen       uint64 // meshGen at the last Set
+	box       []meshBox // the rows and columns of the triangles, by position
 }
-
-// meshGen numbers the Sets of all mesh shaders, so that a shader's
-// generation names its triangles.
-var meshGen atomic.Uint64
-
-// meshBox is a triangle's rows [r0, r1) and columns [c0, c1).
-type meshBox struct{ r0, r1, c0, c1 int32 }
 
 // meshBins lists triangle ids per bin: bin b holds ids[start[b]:start[b+1]].
 type meshBins struct {
@@ -117,26 +127,45 @@ const (
 func (s *MeshShader) Set(tris []MeshTriangle, m Matrix, ramp Ramp) bool {
 	s.ok = false
 	s.gen = meshGen.Add(1)
-	s.tris, s.box = s.tris[:0], s.box[:0]
+	s.tris, s.all, s.box = s.tris[:0], s.all[:0], s.box[:0]
 	if _, ok := m.Invert(); !ok || !m.finite() {
 		return false
 	}
 	s.ramp = ramp
-	c0, r0 := math.MaxInt, math.MaxInt
-	c1, r1 := math.MinInt, math.MinInt
 	var mt meshTri
 	for i := range tris {
 		if !mt.set(&tris[i], m, ramp) {
 			continue
 		}
+		s.all = append(s.all, int32(len(s.tris)))
 		s.tris = append(s.tris, mt)
 		s.box = append(s.box, meshBox{int32(mt.r0), int32(mt.r1), int32(mt.c0), int32(mt.c1)})
-		c0, c1 = min(c0, mt.c0), max(c1, mt.c1)
-		r0, r1 = min(r0, mt.r0), max(r1, mt.r1)
 	}
 	s.ok = true
-	if len(s.tris) == 0 {
-		return true
+	s.index()
+	return true
+}
+
+// index bins the triangles of s.box, whose ids are their positions.
+func (s *MeshShader) index() { s.meshIndex.setup(s.box, s.all) }
+
+// setup makes the grid and bands of x for boxes, the bounds of the
+// triangles in stream order, and of view, which indexes those of boxes:
+// bins hold the positions in view, so that a view (MeshImage's triangles)
+// keeps the order and the ids of the triangles it is made of.
+func (x *meshIndex) setup(boxes []meshBox, view []int32) {
+	x.box = boxes
+	x.grid.start, x.grid.ids = x.grid.start[:0], x.grid.ids[:0]
+	x.band.start, x.band.ids = x.band.start[:0], x.band.ids[:0]
+	if len(boxes) == 0 || len(view) == 0 {
+		return
+	}
+	c0, r0 := math.MaxInt, math.MaxInt
+	c1, r1 := math.MinInt, math.MinInt
+	for _, id := range view {
+		b := &boxes[id]
+		c0, c1 = min(c0, int(b.c0)), max(c1, int(b.c1))
+		r0, r1 = min(r0, int(b.r0)), max(r1, int(b.r1))
 	}
 	// Buckets of 32 pixels, larger while there would be too many.
 	w, h := int64(c1)-int64(c0), int64(r1)-int64(r0)
@@ -147,32 +176,31 @@ func (s *MeshShader) Set(tris []MeshTriangle, m Matrix, ramp Ramp) bool {
 	// Bands of 4 rows, so that few triangles are visited in a row they do
 	// not reach; larger while their entries would take too much memory.
 	bandShift := uint(2)
-	for (h-1)>>bandShift+1 > meshBands || s.bandEntries(r0, bandShift) > max(meshBandIDs, 8*len(s.tris)) {
+	for (h-1)>>bandShift+1 > meshBands || x.bandEntries(boxes, view, r0, bandShift) > max(meshBandIDs, 8*len(view)) {
 		bandShift++
 	}
-	s.gx0, s.gy0, s.c1, s.r1, s.shift, s.bandShift = c0, r0, c1, r1, shift, bandShift
-	s.gw, s.gh = int((w-1)>>shift+1), int((h-1)>>shift+1)
-	s.bin(&s.grid, s.gw*s.gh, false)
-	s.bin(&s.band, int((h-1)>>bandShift+1), true)
-	return true
+	x.gx0, x.gy0, x.c1, x.r1, x.shift, x.bandShift = c0, r0, c1, r1, shift, bandShift
+	x.gw, x.gh = int((w-1)>>shift+1), int((h-1)>>shift+1)
+	x.bin(boxes, view, &x.grid, x.gw*x.gh, false)
+	x.bin(boxes, view, &x.band, int((h-1)>>bandShift+1), true)
 }
 
-// bin lists the triangles in n bins: grid buckets, or bands.
-func (s *MeshShader) bin(b *meshBins, n int, bands bool) {
+// bin lists the triangles of view in n bins: grid buckets, or bands.
+func (x *meshIndex) bin(boxes []meshBox, view []int32, b *meshBins, n int, bands bool) {
 	if cap(b.start) < n+2 {
 		b.start = make([]int32, n+2)
 	}
 	b.start = b.start[:n+2]
 	clear(b.start)
-	w := s.gw
+	w := x.gw
 	if bands {
 		w = 1
 	}
 	// Count into start[k+2], sum, then place each id at start[k+1], which
 	// leaves start[k+1] at the end of bin k.
 	total := 0
-	for i := range s.tris {
-		bx0, bx1, by0, by1 := s.bucketsOf(&s.tris[i], bands)
+	for _, id := range view {
+		bx0, bx1, by0, by1 := x.bucketsOf(&boxes[id], bands)
 		for by := by0; by <= by1; by++ {
 			for bx := bx0; bx <= bx1; bx++ {
 				b.start[by*w+bx+2]++
@@ -187,12 +215,12 @@ func (s *MeshShader) bin(b *meshBins, n int, bands bool) {
 		b.ids = make([]int32, total)
 	}
 	b.ids = b.ids[:total]
-	for i := range s.tris {
-		bx0, bx1, by0, by1 := s.bucketsOf(&s.tris[i], bands)
+	for _, id := range view {
+		bx0, bx1, by0, by1 := x.bucketsOf(&boxes[id], bands)
 		for by := by0; by <= by1; by++ {
 			for bx := bx0; bx <= bx1; bx++ {
 				k := by*w + bx + 1
-				b.ids[b.start[k]] = int32(i)
+				b.ids[b.start[k]] = id
 				b.start[k]++
 			}
 		}
@@ -201,10 +229,10 @@ func (s *MeshShader) bin(b *meshBins, n int, bands bool) {
 
 // bandEntries returns how many entries bands of 2^shift rows from row r0
 // would hold.
-func (s *MeshShader) bandEntries(r0 int, shift uint) int {
+func (x *meshIndex) bandEntries(boxes []meshBox, view []int32, r0 int, shift uint) int {
 	n := 0
-	for i := range s.box {
-		c := &s.box[i]
+	for _, id := range view {
+		c := &boxes[id]
 		n += int((int64(c.r1)-1-int64(r0))>>shift-(int64(c.r0)-int64(r0))>>shift) + 1
 	}
 	return n
@@ -212,13 +240,13 @@ func (s *MeshShader) bandEntries(r0 int, shift uint) int {
 
 // bucketsOf returns the bucket columns and rows, inclusive, that t's
 // bounds touch; for bands, the rows and column 0.
-func (s *MeshShader) bucketsOf(t *meshTri, bands bool) (bx0, bx1, by0, by1 int) {
-	gx, gy := int64(s.gx0), int64(s.gy0)
+func (x *meshIndex) bucketsOf(c *meshBox, bands bool) (bx0, bx1, by0, by1 int) {
+	gx, gy := int64(x.gx0), int64(x.gy0)
 	if bands {
-		return 0, 0, int((int64(t.r0) - gy) >> s.bandShift), int((int64(t.r1) - 1 - gy) >> s.bandShift)
+		return 0, 0, int((int64(c.r0) - gy) >> x.bandShift), int((int64(c.r1) - 1 - gy) >> x.bandShift)
 	}
-	return int((int64(t.c0) - gx) >> s.shift), int((int64(t.c1) - 1 - gx) >> s.shift),
-		int((int64(t.r0) - gy) >> s.shift), int((int64(t.r1) - 1 - gy) >> s.shift)
+	return int((int64(c.c0) - gx) >> x.shift), int((int64(c.c1) - 1 - gx) >> x.shift),
+		int((int64(c.r0) - gy) >> x.shift), int((int64(c.r1) - 1 - gy) >> x.shift)
 }
 
 // ShadeSpan implements Shader.
@@ -287,6 +315,10 @@ func (e *meshEdge) at(yc float64) float64 { return e.x + float64((yc-e.y)*e.slop
 
 // meshTri is a triangle in device space, prepared for painting row by row.
 type meshTri struct {
+	// The vertices in device space, and the determinant of the two edge
+	// vectors from the first, from which barycentric weights follow.
+	px, py [3]float64
+	area   float64
 	// A row's pixels lie between the crossings of the left edges
 	// (inclusive) and the right edges (exclusive). Horizontal edges bound
 	// nothing more than the rows: the top one lies at or above the first
@@ -310,17 +342,50 @@ type meshTri struct {
 // set prepares tri, transformed by m, and reports whether it can cover a
 // pixel.
 func (t *meshTri) set(tri *MeshTriangle, m Matrix, ramp Ramp) bool {
-	var px, py [3]float64
+	var x, y [3]float64
 	for k := range 3 {
-		px[k], py[k] = m.Apply(float64(tri[k].X), float64(tri[k].Y))
-		if !(math.Abs(px[k]) < 1<<30 && math.Abs(py[k]) < 1<<30) {
+		x[k], y[k] = float64(tri[k].X), float64(tri[k].Y)
+	}
+	if !t.shape(x, y, m) {
+		return false
+	}
+	// Values: four colour bytes, or the ramp parameter scaled to an index.
+	t.nv = 4
+	var v [3][4]float64
+	for k := range 3 {
+		if len(ramp) > 0 {
+			v[k] = [4]float64{float64(tri[k].T) * float64(len(ramp)-1)}
+		} else {
+			r, g, b, a := unpack(tri[k].C)
+			v[k] = [4]float64{float64(r), float64(g), float64(b), float64(a)}
+		}
+	}
+	if len(ramp) > 0 {
+		t.nv = 1
+	}
+	t.plane(v)
+	if t.flat && t.fixed {
+		t.color = t.at(t.base[0], t.base[1], t.base[2], t.base[3], ramp)
+	}
+	return true
+}
+
+// shape prepares the geometry of a triangle whose vertices are (x, y) in
+// user space, mapped by m: its device vertices, rows and columns, and
+// edges. It reports whether the triangle can cover a pixel centre.
+func (t *meshTri) shape(x, y [3]float64, m Matrix) bool {
+	for k := range 3 {
+		t.px[k], t.py[k] = m.Apply(x[k], y[k])
+		if !(math.Abs(t.px[k]) < 1<<30 && math.Abs(t.py[k]) < 1<<30) {
 			return false
 		}
 	}
+	px, py := &t.px, &t.py
 	area := (px[1]-px[0])*(py[2]-py[0]) - (px[2]-px[0])*(py[1]-py[0])
 	if area == 0 || math.IsNaN(area) {
 		return false
 	}
+	t.area = area
 	// Rows and columns whose centres the triangle can contain: row
 	// centres lie in [ylo, yhi).
 	ylo, yhi := min(py[0], py[1], py[2]), max(py[0], py[1], py[2])
@@ -358,30 +423,21 @@ func (t *meshTri) set(tri *MeshTriangle, m Matrix, ramp Ramp) bool {
 			nr++
 		}
 	}
-
-	// Values: four colour bytes, or the ramp parameter scaled to an index.
-	t.nv = 4
-	var v [3][4]float64
-	for k := range 3 {
-		if len(ramp) > 0 {
-			v[k] = [4]float64{float64(tri[k].T) * float64(len(ramp)-1)}
-		} else {
-			r, g, b, a := unpack(tri[k].C)
-			v[k] = [4]float64{float64(r), float64(g), float64(b), float64(a)}
-		}
-	}
-	if len(ramp) > 0 {
-		t.nv = 1
-	}
-	ex1, ey1 := px[1]-px[0], py[1]-py[0]
-	ex2, ey2 := px[2]-px[0], py[2]-py[0]
 	t.x0, t.y0 = px[0], py[0]
+	return true
+}
+
+// plane fills the fixed point and floating point planes of the values
+// v at the vertices: v(x, y) = val + gx·(x − x0) + gy·(y − y0).
+func (t *meshTri) plane(v [3][4]float64) {
+	ex1, ey1 := t.px[1]-t.px[0], t.py[1]-t.py[0]
+	ex2, ey2 := t.px[2]-t.px[0], t.py[2]-t.py[0]
 	t.fixed, t.flat = true, true
 	// Bounds that keep every partial sum of the fixed point below 2^53.
 	const lim = 1 << 27
 	w, h := float64(t.c1-t.c0+1), float64(t.r1-t.r0+1)
 	dx, dy := float64(t.c0)+0.5-t.x0, float64(t.r0)+0.5-t.y0
-	inv := 1 / area
+	inv := 1 / t.area
 	for c := range t.nv {
 		d1, d2 := v[1][c]-v[0][c], v[2][c]-v[0][c]
 		t.val[c] = v[0][c]
@@ -394,10 +450,6 @@ func (t *meshTri) set(tri *MeshTriangle, m Matrix, ramp Ramp) bool {
 		t.sx[c] = int64(t.gx[c] * meshOne)
 		t.sy[c] = int64(t.gy[c] * meshOne)
 	}
-	if t.flat && t.fixed {
-		t.color = t.at(t.base[0], t.base[1], t.base[2], t.base[3], ramp)
-	}
-	return true
 }
 
 // span returns the pixels [i0, i1) of row y, one of the triangle's rows,
