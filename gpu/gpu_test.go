@@ -430,6 +430,96 @@ func absd(a, b uint8) int {
 	return int(b - a)
 }
 
+// TestGradientTiling draws repeat and reflect gradients the GPU computes,
+// linear and radial, with knots and a hard stop, against the canvas's
+// bytes: the flags and the WGSL mapping must match Gradient.mapT.
+func TestGradientTiling(t *testing.T) {
+	d := device(t)
+	const w, h = 160, 120
+	tg, err := d.NewTarget(w, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tg.Close()
+	want := image.NewRGBA(image.Rect(0, 0, w, h))
+	got := image.NewRGBA(want.Rect)
+	ramp := make(stilus.Ramp, 32)
+	for i := range ramp {
+		ramp[i] = stilus.PackRGBA(color.RGBA{uint8(i * 8), uint8(200 - i*5), 90, 255})
+	}
+	knots := make([]float32, len(ramp))
+	for i := range knots {
+		knots[i] = float32(i*i) / float32((len(knots)-1)*(len(knots)-1))
+	}
+	knots[11] = knots[10] // a hard stop
+	var shaders []stilus.Shader
+	for i := 0; i < 8; i++ {
+		var g stilus.Gradient
+		g.Ramp, g.Alpha = ramp, []uint8{255, 170}[i%2]
+		// Extend off: tiling still paints past t in [0, 1].
+		g.Extend = [2]bool{false, false}
+		g.Mode = []stilus.GradientMode{stilus.GradientRepeat, stilus.GradientReflect}[i%2]
+		g.Outside = stilus.PackRGBA(color.RGBA{0, 0, 60, 60})
+		if i%2 == 0 {
+			g.Knots = knots
+		}
+		m := stilus.Matrix{1.3, 0.4, -0.3, 1.1, 5, 3}
+		if i < 4 {
+			// A short gradient axis so most pixels lie in other periods.
+			// Half-pixel offsets keep pixel centres off the integer
+			// period seams where the float32 reduction can land just short
+			// of the seam (ADR 0009's precision boundary).
+			lg := &stilus.LinearGradient{Gradient: g}
+			lg.Set(20.25, 20.25, 30.25+float64(i)*2, 24.25, m)
+			shaders = append(shaders, lg)
+		} else {
+			// End radii grow with i so the circles stay away from a
+			// vanishing discriminant, where float32 and float64 roots
+			// legitimately differ (ADR 0009's precision boundary).
+			rg := &stilus.RadialGradient{Gradient: g}
+			rg.Set(40+float64(i)*3, 40, float64(i%2)*5, 55, 50, 16+float64(i)*3, m)
+			shaders = append(shaders, rg)
+		}
+	}
+	ops := func(c *stilus.Canvas) {
+		for i, sh := range shaders {
+			p := &stilus.Paint{Shader: sh}
+			var e stilus.Path
+			x, y := float32((i%4)*40), float32((i/4)*60)
+			e.Rect(x, y, x+40, y+60)
+			c.Fill(&e, stilus.Identity, stilus.NonZero, p)
+		}
+	}
+	fill(want, white)
+	c := stilus.NewCanvas(want)
+	ops(c)
+	tg.Clear(white)
+	c.ResetCompositor(tg, tg.Bounds())
+	ops(c)
+	if err := tg.ReadRGBA(got); err != nil {
+		t.Fatal(err)
+	}
+	mx, mean := deviation(want.Pix, got.Pix)
+	t.Logf("max %d/255, mean %.4f/255", mx, mean)
+	steps := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			a, b := want.RGBAAt(x, y), got.RGBAAt(x, y)
+			if max(absd(a.R, b.R), absd(a.G, b.G), absd(a.B, b.B), absd(a.A, b.A)) > 2 {
+				steps++
+			}
+		}
+	}
+	t.Logf("%d pixels a ramp step off", steps)
+	// The short gradient axes put many pixel centres near a ramp entry's
+	// boundary after the float32 reduction, so one-step ties (the float32
+	// rounding ADR 0009 records) are more frequent than in TestGradients;
+	// none may exceed a single step.
+	if mx > 8 || steps > w*h/400 || mean > 0.05 {
+		t.Errorf("deviation max %d/255, mean %.4f/255, %d pixels beyond 2/255", mx, mean, steps)
+	}
+}
+
 // TestImages draws images the GPU samples: RGBA, indexed and bit planes,
 // nearest and bilinear, magnified, reduced (mip levels) and rotated,
 // repeating tiles, translucent, through a mask and as stencils, as fills

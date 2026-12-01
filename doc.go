@@ -26,7 +26,8 @@
 //   - Shaders paint what a solid colour cannot, per span: ImageShader
 //     (Texture with mip levels, edge-repeating or periodic for pattern
 //     tiles), LinearGradient and RadialGradient (a
-//     Ramp of colours, evenly spaced or at Knots), MeshShader
+//     Ramp of colours, evenly spaced or at Knots, clamped at the ends or
+//     tiled with GradientRepeat and GradientReflect), MeshShader
 //     (Gouraud-shaded triangles), LayerShader (a layer with opacity, mask
 //     and BlendMode, removing the backdrop of non-isolated groups),
 //     MaskShader and GlyphCache (glyph coverage masks).

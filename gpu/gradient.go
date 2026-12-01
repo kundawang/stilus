@@ -9,7 +9,8 @@ import (
 
 // Gradient records (spans.wgsl, gradColor), in words:
 //
-//	0      flags: gradRadial, gradExtend0, gradExtend1, gradKnots, gradLinearEq
+//	0      flags: gradRadial, gradExtend0, gradExtend1, gradKnots,
+//	       gradLinearEq, gradRepeat, gradReflect
 //	1      n, the ramp's length
 //	2, 3   word offsets of the ramp and the knots, relative to the record
 //	4      Outside, premultiplied RGBA8, R in the low byte
@@ -29,6 +30,8 @@ const (
 	gradExtend1
 	gradKnots
 	gradLinearEq
+	gradRepeat
+	gradReflect
 
 	gradHead = 19
 )
@@ -81,6 +84,12 @@ func (t *Target) gradient(sh stilus.Shader) stilus.Blitter {
 	}
 	if f.LinearEq {
 		flags |= gradLinearEq
+	}
+	switch g.Mode {
+	case stilus.GradientRepeat:
+		flags |= gradRepeat
+	case stilus.GradientReflect:
+		flags |= gradReflect
 	}
 	r := b.rec[:0]
 	put := func(v uint32) { r = binary.LittleEndian.AppendUint32(r, v) }

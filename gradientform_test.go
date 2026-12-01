@@ -11,7 +11,7 @@ import (
 
 // formParam computes a gradient's parameter at the centre of pixel (x, y)
 // from its form alone, as GradientForm documents it.
-func formParam(f *stilus.GradientForm, ext [2]bool, x, y int) float64 {
+func formParam(g *stilus.Gradient, f *stilus.GradientForm, x, y int) float64 {
 	fx, fy := float64(x)+0.5, float64(y)+0.5
 	if !f.Radial {
 		return f.A*fx + f.B*fy + f.C
@@ -40,7 +40,7 @@ func formParam(f *stilus.GradientForm, ext [2]bool, x, y int) float64 {
 		}
 	}
 	for _, t := range [2]float64{t1, t2} {
-		if f.R0+t*f.DR < 0 || t < 0 && !ext[0] || t > 1 && !ext[1] {
+		if f.R0+t*f.DR < 0 || !formInRange(g, t) {
 			continue
 		}
 		return t
@@ -48,14 +48,38 @@ func formParam(f *stilus.GradientForm, ext [2]bool, x, y int) float64 {
 	return math.NaN()
 }
 
+// formMapT maps t to a period in [0, 1] as Gradient.mapT documents it.
+func formMapT(mode stilus.GradientMode, t float64) float64 {
+	switch mode {
+	case stilus.GradientRepeat:
+		if r := math.Mod(t, 1); r < 0 {
+			return r + 1
+		} else {
+			return r
+		}
+	case stilus.GradientReflect:
+		q := math.Floor(t)
+		r := t - q
+		if m := math.Mod(q, 2); m != 0 {
+			return 1 - r
+		}
+		return r
+	default:
+		return t
+	}
+}
+
+// formInRange is Gradient.draws, from the form and the exported fields.
+func formInRange(g *stilus.Gradient, t float64) bool {
+	if g.Mode != stilus.GradientClamp {
+		return !math.IsNaN(t) && !math.IsInf(t, 0)
+	}
+	return (t >= 0 || g.Extend[0]) && (t <= 1 || g.Extend[1])
+}
+
 // formColor is the colour at t of a gradient with form f.
 func formColor(g *stilus.Gradient, f *stilus.GradientForm, t float64) uint32 {
-	var c uint32
-	switch {
-	case t < 0 && !g.Extend[0], t > 1 && !g.Extend[1], math.IsNaN(t):
-		c = g.Outside
-	default:
-		t = min(max(t, 0), 1)
+	lookup := func(t float64) uint32 {
 		r := g.Ramp
 		if k := f.Knots; k != nil {
 			i := 0
@@ -63,15 +87,28 @@ func formColor(g *stilus.Gradient, f *stilus.GradientForm, t float64) uint32 {
 				i++
 			}
 			if t <= k[i] || i+1 == len(k) {
-				c = r[i]
-			} else {
-				w := uint32(int64((t-k[i])*(1/(k[i+1]-k[i]))*256 + 0.5))
-				a, b := stilus.UnpackRGBA(r[i]), stilus.UnpackRGBA(r[i+1])
-				lerp := func(a, b uint8) uint8 { return uint8((uint32(a)*(256-w) + uint32(b)*w + 128) >> 8) }
-				c = stilus.PackRGBA(color.RGBA{lerp(a.R, b.R), lerp(a.G, b.G), lerp(a.B, b.B), lerp(a.A, b.A)})
+				return r[i]
 			}
+			w := uint32(int64((t-k[i])*(1/(k[i+1]-k[i]))*256 + 0.5))
+			a, b := stilus.UnpackRGBA(r[i]), stilus.UnpackRGBA(r[i+1])
+			lerp := func(a, b uint8) uint8 { return uint8((uint32(a)*(256-w) + uint32(b)*w + 128) >> 8) }
+			return stilus.PackRGBA(color.RGBA{lerp(a.R, b.R), lerp(a.G, b.G), lerp(a.B, b.B), lerp(a.A, b.A)})
+		}
+		return r[int(t*float64(len(r)-1)+0.5)]
+	}
+	var c uint32
+	if g.Mode != stilus.GradientClamp {
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			c = g.Outside
 		} else {
-			c = r[int(t*float64(len(r)-1)+0.5)]
+			c = lookup(formMapT(g.Mode, t))
+		}
+	} else {
+		switch {
+		case t < 0 && !g.Extend[0], t > 1 && !g.Extend[1], math.IsNaN(t):
+			c = g.Outside
+		default:
+			c = lookup(min(max(t, 0), 1))
 		}
 	}
 	if g.Alpha != 255 {
@@ -107,6 +144,7 @@ func TestGradientForm(t *testing.T) {
 		var g stilus.Gradient
 		g.Ramp = ramp
 		g.Extend = [2]bool{rng.Intn(2) == 0, rng.Intn(2) == 0}
+		g.Mode = []stilus.GradientMode{stilus.GradientClamp, stilus.GradientRepeat, stilus.GradientReflect}[n%3]
 		g.Outside = stilus.PackRGBA(color.RGBA{10, 0, 0, 40})
 		g.Alpha = []uint8{255, 160, 7}[n%3]
 		if n%2 == 0 {
@@ -133,9 +171,9 @@ func TestGradientForm(t *testing.T) {
 		for y := 0; y < 100; y += 7 {
 			sh.ShadeSpan(y, -10, dst)
 			for i, want := range dst {
-				got := formColor(&g, &f, formParam(&f, g.Extend, i-10, y))
+				got := formColor(&g, &f, formParam(&g, &f, i-10, y))
 				if got != want {
-					t.Fatalf("case %d (%v), pixel (%d,%d): form %08x, ShadeSpan %08x", n, f.Radial, i-10, y, got, want)
+					t.Fatalf("case %d (%v, mode %d), pixel (%d,%d): form %08x, ShadeSpan %08x", n, f.Radial, g.Mode, i-10, y, got, want)
 				}
 				checked++
 			}

@@ -24,14 +24,36 @@ func (r Ramp) At(t float64) uint32 {
 	return r[int(t*float64(n-1)+0.5)]
 }
 
+// GradientMode says what a gradient does with a parameter t outside [0, 1].
+type GradientMode int
+
+const (
+	// GradientClamp keeps the default behaviour: t before 0 or past 1
+	// takes the end colour where the gradient Extends, and Outside where
+	// it does not.
+	GradientClamp GradientMode = iota
+	// GradientRepeat tiles the ramp: the parameter is reduced modulo one
+	// period, so t and t+n (n an integer) take the same colour. The
+	// gradient then paints everywhere, ignoring Extend.
+	GradientRepeat
+	// GradientReflect tiles the ramp in alternating directions, each
+	// period mirrored: t in [2n, 2n+1] maps to t−2n and t in
+	// [2n+1, 2n+2] to 2n+2−t (n an integer). The gradient then paints
+	// everywhere, ignoring Extend.
+	GradientReflect
+)
+
 // Gradient is what linear and radial gradients share.
 type Gradient struct {
 	// Ramp maps the gradient's parameter to colours.
 	Ramp Ramp
 	// Extend continues the colour at t = 0 before the start (Extend[0])
 	// and the colour at t = 1 past the end (Extend[1]); where the gradient
-	// does not extend it paints Outside.
+	// does not extend it paints Outside. Repeat and Reflect modes ignore it.
 	Extend [2]bool
+	// Mode maps a parameter outside [0, 1] to a period inside it; the zero
+	// value, GradientClamp, leaves Extend and Outside in charge.
+	Mode GradientMode
 	// Outside is the premultiplied colour (PackRGBA layout) painted
 	// where the gradient is not defined; 0 is transparent.
 	Outside uint32
@@ -126,24 +148,35 @@ func (g *Gradient) knotColor(t float64, i int) (uint32, int) {
 func (g *Gradient) knotColors(ts []float64, dst []uint32) {
 	dst = dst[:len(ts)]
 	k, inv, idx, r := g.kt, g.kinv, g.kidx, g.Ramp
+	tiling := g.Mode != GradientClamp
 	i := 0
 	for j, t := range ts {
-		switch {
-		case t < 0:
-			if !g.Extend[0] {
+		if tiling {
+			// A non-finite parameter is Outside, the same result a
+			// non-tiling gradient gives it.
+			if math.IsNaN(t) || math.IsInf(t, 0) {
 				dst[j] = g.Outside
 				continue
 			}
-			t = 0
-		case t > 1:
-			if !g.Extend[1] {
+			t = g.mapT(t)
+		} else {
+			switch {
+			case t < 0:
+				if !g.Extend[0] {
+					dst[j] = g.Outside
+					continue
+				}
+				t = 0
+			case t > 1:
+				if !g.Extend[1] {
+					dst[j] = g.Outside
+					continue
+				}
+				t = 1
+			case !(t >= 0): // NaN
 				dst[j] = g.Outside
 				continue
 			}
-			t = 1
-		case !(t >= 0): // NaN
-			dst[j] = g.Outside
-			continue
 		}
 		// knotColor, inlined.
 		if !(k[i] <= t && (i+1 == len(k) || t < k[i+1])) {
@@ -162,6 +195,40 @@ func (g *Gradient) knotColors(ts []float64, dst []uint32) {
 	}
 }
 
+// mapT reduces t to a period in [0, 1] for Repeat and Reflect modes; an
+// integer t is a seam that maps to 0 (Repeat) or, for Reflect, 0 at an
+// even seam and 1 at an odd one. A non-finite t stays non-finite, and the
+// caller paints Outside, so an invalid parameter behaves as in clamp mode.
+func (g *Gradient) mapT(t float64) float64 {
+	switch g.Mode {
+	case GradientRepeat:
+		if r := math.Mod(t, 1); r < 0 {
+			return r + 1
+		} else {
+			return r
+		}
+	case GradientReflect:
+		q := math.Floor(t)
+		r := t - q
+		if m := math.Mod(q, 2); m != 0 { // odd seam; Mod is in (−2, 2)
+			return 1 - r
+		}
+		return r
+	default:
+		return t
+	}
+}
+
+// draws reports whether a radial gradient's root t lies in the range it
+// paints: the extended ends when clamping, any finite t once a tiling mode
+// maps it into a period.
+func (g *Gradient) draws(t float64) bool {
+	if g.Mode != GradientClamp {
+		return !math.IsNaN(t) && !math.IsInf(t, 0)
+	}
+	return (t >= 0 || g.Extend[0]) && (t <= 1 || g.Extend[1])
+}
+
 // knotted reports whether colours are looked up between knots: Set found
 // them usable, and the ramp has not changed length since.
 func (g *Gradient) knotted() bool { return len(g.kt) > 0 && len(g.kt) == len(g.Ramp) }
@@ -170,7 +237,8 @@ func (g *Gradient) knotted() bool { return len(g.kt) > 0 && len(g.kt) == len(g.R
 const knotChunk = 64
 
 // color returns the colour at parameter t, Outside where the gradient does
-// not extend.
+// not extend. It is clamp mode only, which keeps it small enough to inline
+// into the span loops; Repeat and Reflect take tileColor.
 func (g *Gradient) color(t float64) uint32 {
 	switch {
 	case t < 0:
@@ -186,8 +254,18 @@ func (g *Gradient) color(t float64) uint32 {
 	case !(t >= 0): // NaN
 		return g.Outside
 	}
-	// Without knots: callers take the knotted paths first, which keeps
-	// color small enough to inline into their loops.
+	// Without knots: callers take the knotted paths first.
+	r := g.Ramp
+	return r[int(t*float64(len(r)-1)+0.5)]
+}
+
+// tileColor is color for Repeat and Reflect modes: a non-finite parameter
+// is Outside, as for an invalid parameter in clamp mode.
+func (g *Gradient) tileColor(t float64) uint32 {
+	if math.IsNaN(t) || math.IsInf(t, 0) {
+		return g.Outside
+	}
+	t = g.mapT(t)
 	r := g.Ramp
 	return r[int(t*float64(len(r)-1)+0.5)]
 }
@@ -246,11 +324,14 @@ func (g *LinearGradient) ShadeSpan(y, x int, dst []uint32) {
 	// span, so a pixel's colour does not depend on where its span starts
 	// (fx counts exactly: it stays far below 2^52).
 	ty := g.b*(float64(y)+0.5) + g.c
+	tiling := g.Mode != GradientClamp
 	switch {
 	case g.a == 0 && g.knotted():
 		var c [1]uint32
 		g.knotColors([]float64{ty}, c[:])
 		fill32(dst, c[0])
+	case g.a == 0 && tiling:
+		fill32(dst, g.tileColor(ty))
 	case g.a == 0:
 		fill32(dst, g.color(ty))
 	case g.knotted():
@@ -263,6 +344,12 @@ func (g *LinearGradient) ShadeSpan(y, x int, dst []uint32) {
 				fx++
 			}
 			g.knotColors(t, dst[o:])
+		}
+	case tiling:
+		fx := float64(x) + 0.5
+		for i := range dst {
+			dst[i] = g.tileColor(g.a*fx + ty)
+			fx++
 		}
 	default:
 		fx := float64(x) + 0.5
@@ -355,6 +442,29 @@ func (g *RadialGradient) ShadeSpan(y, x int, dst []uint32) {
 		g.scale(dst)
 		return
 	}
+	if g.Mode != GradientClamp {
+		if concentric {
+			fx := fx0
+			for i := range dst {
+				dst[i] = g.tileColor(g.concentricParam(m[0]*fx+cu, m[1]*fx+cv))
+				fx++
+			}
+		} else if g.quad {
+			fx := fx0
+			for i := range dst {
+				dst[i] = g.tileColor(g.quadParam(m[0]*fx+cu, m[1]*fx+cv))
+				fx++
+			}
+		} else {
+			fx := fx0
+			for i := range dst {
+				dst[i] = g.tileColor(g.param(m[0]*fx+cu, m[1]*fx+cv))
+				fx++
+			}
+		}
+		g.scale(dst)
+		return
+	}
 	if concentric {
 		fx := fx0
 		for i := range dst {
@@ -426,7 +536,7 @@ func (g *RadialGradient) param(u, v float64) float64 {
 		if g.r0+t*g.dr < 0 {
 			continue
 		}
-		if (t < 0 && !g.Extend[0]) || (t > 1 && !g.Extend[1]) {
+		if !g.draws(t) {
 			continue
 		}
 		return t
@@ -455,10 +565,10 @@ func (g *RadialGradient) quadParam(u, v float64) float64 {
 	if g.qa < 0 {
 		hi, lo = lo, hi
 	}
-	if t := hi / g.qa; !(g.r0+t*g.dr < 0) && !(t < 0 && !g.Extend[0]) && !(t > 1 && !g.Extend[1]) {
+	if t := hi / g.qa; !(g.r0+t*g.dr < 0) && g.draws(t) {
 		return t
 	}
-	if t := lo / g.qa; !(g.r0+t*g.dr < 0) && !(t < 0 && !g.Extend[0]) && !(t > 1 && !g.Extend[1]) {
+	if t := lo / g.qa; !(g.r0+t*g.dr < 0) && g.draws(t) {
 		return t
 	}
 	return math.NaN()
@@ -466,8 +576,8 @@ func (g *RadialGradient) quadParam(u, v float64) float64 {
 
 // GradientForm describes how a gradient computes its parameter t at a
 // device pixel, for a renderer that computes it itself, such as a GPU
-// shader. The colour at t is the gradient's: Ramp, Knots, Extend, Outside
-// and Alpha of its Gradient, with the knots as Knots below.
+// shader. The colour at t is the gradient's: Ramp, Knots, Mode, Extend,
+// Outside and Alpha of its Gradient, with the knots as Knots below.
 //
 // A linear gradient has t = A·x + B·y + C at the pixel centre (x, y).
 //
@@ -476,12 +586,19 @@ func (g *RadialGradient) quadParam(u, v float64) float64 {
 // and t solves QA·t² − 2·b·t + c = 0 with b = u·DX + v·DY + R0·DR and
 // c = u² + v² − R0² (with LinearEq set, the equation is linear:
 // t = c / (2·b), none where b = 0). Of the two roots the larger is taken
-// if its radius R0 + t·DR is not negative and it lies in the range drawn
-// (t < 0 only with Extend[0], t > 1 only with Extend[1]), else the
-// smaller under the same conditions; with neither, and where the
+// if its radius R0 + t·DR is not negative and it lies in the range drawn,
+// else the smaller under the same conditions; with neither, and where the
 // discriminant is negative, the pixel takes Outside.
+//
+// Mode then maps t to the ramp's period before the colour is looked up:
+// GradientClamp leaves t as is (t < 0 only with Extend[0], t > 1 only with
+// Extend[1], else Outside); GradientRepeat reduces t modulo one period and
+// GradientReflect mirrors each period, both over all finite t, ignoring
+// Extend; a non-finite t takes Outside.
 type GradientForm struct {
 	Radial bool
+	// Mode is the Gradient's Mode, the mapping of t to a ramp period.
+	Mode GradientMode
 	// Linear gradients.
 	A, B, C float64
 	// Radial gradients.
@@ -508,7 +625,7 @@ func (g *LinearGradient) Form() (GradientForm, bool) {
 	if !g.ok || len(g.Ramp) == 0 || g.Alpha == 0 {
 		return GradientForm{}, false
 	}
-	return GradientForm{A: g.a, B: g.b, C: g.c, Knots: g.formKnots()}, true
+	return GradientForm{Mode: g.Mode, A: g.a, B: g.b, C: g.c, Knots: g.formKnots()}, true
 }
 
 // Form returns how the gradient computes its parameter, and false when it
@@ -518,7 +635,7 @@ func (g *RadialGradient) Form() (GradientForm, bool) {
 		return GradientForm{}, false
 	}
 	return GradientForm{
-		Radial: true, Inv: g.inv,
+		Radial: true, Mode: g.Mode, Inv: g.inv,
 		X0: g.x0, Y0: g.y0, R0: g.r0, DX: g.dx, DY: g.dy, DR: g.dr, QA: g.qa,
 		LinearEq: g.linear, Knots: g.formKnots(),
 	}, true

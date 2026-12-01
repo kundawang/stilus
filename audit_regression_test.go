@@ -336,25 +336,27 @@ func TestClipPathBeyondLimit(t *testing.T) {
 // used to round to the other side.
 func TestGradientSpanIndependent(t *testing.T) {
 	ramp := Ramp{pack(255, 0, 0, 255), pack(0, 0, 255, 255)}
-	var lin LinearGradient
-	lin.Ramp, lin.Alpha, lin.Extend = ramp, 255, [2]bool{true, true}
-	lin.Set(0, 0, 31, 0, Identity)
-	var rad RadialGradient
-	rad.Ramp, rad.Alpha, rad.Extend = ramp, 255, [2]bool{true, true}
-	rad.Set(3.3, 1.7, 0, 3.3, 1.7, 31, Identity)
-	var rot RadialGradient
-	rot.Ramp, rot.Alpha, rot.Extend = ramp, 255, [2]bool{true, true}
-	rot.Set(1, 2, 3, 20, 5, 29, Rotate(0.3))
-	for name, s := range map[string]Shader{"linear": &lin, "radial": &rad, "radial off-centre": &rot} {
-		for _, y := range []int{0, 7, -13} {
-			one := make([]uint32, 1)
-			for _, x0 := range []int{-100, -37, -20, -3, 1} {
-				span := make([]uint32, 140)
-				s.ShadeSpan(y, x0, span)
-				for i := range span {
-					s.ShadeSpan(y, x0+i, one)
-					if one[0] != span[i] {
-						t.Fatalf("%s: pixel (%d,%d) is %v alone, %v in a span from x=%d", name, x0+i, y, UnpackRGBA(one[0]), UnpackRGBA(span[i]), x0)
+	for _, mode := range []GradientMode{GradientClamp, GradientRepeat, GradientReflect} {
+		var lin LinearGradient
+		lin.Ramp, lin.Alpha, lin.Extend, lin.Mode = ramp, 255, [2]bool{true, true}, mode
+		lin.Set(0, 0, 31, 0, Identity)
+		var rad RadialGradient
+		rad.Ramp, rad.Alpha, rad.Extend, rad.Mode = ramp, 255, [2]bool{true, true}, mode
+		rad.Set(3.3, 1.7, 0, 3.3, 1.7, 31, Identity)
+		var rot RadialGradient
+		rot.Ramp, rot.Alpha, rot.Extend, rot.Mode = ramp, 255, [2]bool{true, true}, mode
+		rot.Set(1, 2, 3, 20, 5, 29, Rotate(0.3))
+		for name, s := range map[string]Shader{"linear": &lin, "radial": &rad, "radial off-centre": &rot} {
+			for _, y := range []int{0, 7, -13} {
+				one := make([]uint32, 1)
+				for _, x0 := range []int{-100, -37, -20, -3, 1} {
+					span := make([]uint32, 140)
+					s.ShadeSpan(y, x0, span)
+					for i := range span {
+						s.ShadeSpan(y, x0+i, one)
+						if one[0] != span[i] {
+							t.Fatalf("mode %d, %s: pixel (%d,%d) is %v alone, %v in a span from x=%d", mode, name, x0+i, y, UnpackRGBA(one[0]), UnpackRGBA(span[i]), x0)
+						}
 					}
 				}
 			}

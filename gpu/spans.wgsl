@@ -196,6 +196,37 @@ fn div255(v: u32) -> u32 {
     return (x + (x >> 8u)) >> 8u;
 }
 
+// gradMapT maps a gradient's parameter to a period in [0, 1]: repeat
+// folds modulo one period, reflect mirrors every period, as stilus's
+// Gradient.mapT; an integer t is a seam at 0, or 1 on an odd reflect seam.
+fn gradMapT(t: f32, flags: u32) -> f32 {
+    if ((flags & 32u) != 0u) {
+        let r = t - floor(t);
+        return r;
+    }
+    if ((flags & 64u) != 0u) {
+        let q = floor(t);
+        let r = t - q;
+        if (fract(q * 0.5) != 0.0) {
+            return 1.0 - r;
+        }
+        return r;
+    }
+    return t;
+}
+
+// gradInRange says whether a radial root t is drawn: a tiling gradient
+// draws every finite root and ignores Extend; a clamping one keeps the
+// ends only where it extends, as stilus's Gradient.draws.
+fn gradInRange(t: f32, flags: u32) -> bool {
+    if ((flags & 96u) != 0u) {
+        return t == t && abs(t) <= 3.4028235e38;
+    }
+    let e0 = (flags & 2u) != 0u;
+    let e1 = (flags & 4u) != 0u;
+    return !(t < 0.0 && !e0) && !(t > 1.0 && !e1);
+}
+
 // gradT returns a gradient's parameter at the pixel centre p, and false
 // where no circle of a radial gradient passes through it.
 fn gradT(r: u32, p: vec2<f32>) -> vec2<f32> {
@@ -235,12 +266,12 @@ fn gradT(r: u32, p: vec2<f32>) -> vec2<f32> {
             t2 = x;
         }
     }
-    let e0 = (flags & 2u) != 0u;
-    let e1 = (flags & 4u) != 0u;
-    if (!(r0 + t1 * dr < 0.0) && !(t1 < 0.0 && !e0) && !(t1 > 1.0 && !e1)) {
+    // A tiling gradient paints every finite root, ignoring Extend;
+    // clamping keeps the ends only where the gradient extends.
+    if (!(r0 + t1 * dr < 0.0) && gradInRange(t1, flags)) {
         return vec2<f32>(t1, 1.0);
     }
-    if (!(r0 + t2 * dr < 0.0) && !(t2 < 0.0 && !e0) && !(t2 > 1.0 && !e1)) {
+    if (!(r0 + t2 * dr < 0.0) && gradInRange(t2, flags)) {
         return vec2<f32>(t2, 1.0);
     }
     return vec2<f32>(0.0, 0.0);
@@ -258,11 +289,13 @@ fn gradColor(r: u32, p: vec2<f32>) -> vec4<f32> {
     var t = tv.x;
     var c = words[r + 4u];
     var inside = tv.y > 0.0;
-    if (inside && t < 0.0) {
+    let tile = (flags & 96u) != 0u;
+    if (inside && tile) {
+        t = gradMapT(t, flags);
+    } else if (inside && t < 0.0) {
         inside = (flags & 2u) != 0u;
         t = 0.0;
-    }
-    if (inside && t > 1.0) {
+    } else if (inside && t > 1.0) {
         inside = (flags & 4u) != 0u;
         t = 1.0;
     }
