@@ -33,6 +33,7 @@ when its shaders or kernels exist with tests and cera's ADR can use them.
 | [0016](0016-texture-store.md) | Texture planes kept across flushes | ADR 0011 (viewers) | accepted |
 | [0017](0017-recorders.md) | Several canvases drawing onto one target at once | cera's banded rendering | accepted |
 | [0018](0018-gpu-shader-types.md) | Callers' shaders on the GPU | #67 | accepted |
+| [0019](0019-clip-union.md) | Clip to the union of many areas in one mask | cera (badge and texture clipping) | accepted |
 
 ## Template
 

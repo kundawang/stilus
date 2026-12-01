@@ -53,6 +53,16 @@ var u stilus.Union
 u.Stroke(line1, ctm, style)                       // u.Fill(path, ctm, rule), u.Shape(&sh)
 u.Stroke(line2, ctm, style)
 c.FillUnion(&u, paint)
+
+// Clip to the union of many areas in one mask: the clip is the intersection
+// of the enclosing clip with the union, so abutting elements leave no seam
+// along the pixel where they meet, and PopClip restores the enclosing clip.
+u.Reset()
+u.Fill(badgeLeft, ctm, stilus.NonZero)
+u.Fill(badgeRight, ctm, stilus.NonZero)
+c.ClipUnion(&u)                                   // rasterized once, pushed on the clip stack
+c.Fill(texture, ctm, stilus.NonZero, paint)       // texture falls in the union, and only there
+c.PopClip()
 ```
 
 Integration points for other renderers: implement `Blitter` (own pixel
@@ -358,7 +368,11 @@ avoided in `simd_amd64.go`:
   where they abut or overlap along antialiased edges, 1 − (1 − a)(1 − b)
   instead of a + b. `Union` and `Canvas.FillUnion` sum their coverage in
   one accumulator instead and match the supersampled union
-  (`TestFillUnionRef`; [ADR 0006](docs/adr/0006-union.md)).
+  (`TestFillUnionRef`; [ADR 0006](docs/adr/0006-union.md)). `Canvas.ClipUnion`
+  uses the same accumulator to intersect the clip with the union of many
+  elements at once: the mask covers the join once, so a clip to abutting
+  areas has no seam either, and `PopClip` restores the enclosing clip
+  ([ADR 0019](docs/adr/0019-clip-union.md)).
 - Fuzz targets: `FuzzFill`, `FuzzStroke`.
 
 ## Development

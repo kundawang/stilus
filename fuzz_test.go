@@ -100,6 +100,13 @@ func FuzzStroke(f *testing.F) {
 		c.Stroke(p, m, &StrokeStyle{Width: w, Dash: []float64{2, 3}}, opaque)
 		c.ClipPath(p, m, NonZero)
 		c.Fill(p, m, EvenOdd, paint)
+		// A union clip, the same path again, and a stroke of it.
+		var u Union
+		u.Fill(p, m, NonZero)
+		u.Stroke(p, m, &StrokeStyle{Width: w})
+		c.ClipUnion(&u)
+		c.Fill(p, m, NonZero, paint)
+		c.PopClip()
 		if err := c.Err(); err != nil && err != ErrEdgeBudget && err != ErrDashBudget {
 			t.Fatal(err)
 		}

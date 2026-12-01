@@ -92,8 +92,13 @@ type Canvas struct {
 	frac   fracBlitter
 	scale  scaleBlitter
 	writer maskWriter
-	stack  []clipState
-	masks  []*clipMask
+	// uw unions ClipUnion's summed elements, and each separate element's
+	// coverage over them, into a clip mask; stk scales the coverage of a
+	// dense dash pattern (see union.go).
+	uw    unionMaskWriter
+	stk   scaledWriter
+	stack []clipState
+	masks []*clipMask
 	// overflow counts clips pushed beyond MaxClipDepth; they clip away
 	// everything (empty) without growing the stack.
 	overflow int

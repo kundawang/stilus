@@ -88,8 +88,44 @@ func (m *ClipMask) Row(y int, dst []uint8) []uint8 {
 	return dst
 }
 
-// apply multiplies the coverage cov of the pixels from x on row y by the
-// mask, as maskBlitter does, and returns the pixels that remain.
+// clearRows zeroes the whole mask, for one written in several passes rather
+// than once left to right (see unionMaskWriter): a row may be spanned by
+// different elements' passes, or skipped by one after another spanned it.
+func (m *clipMask) clearRows() {
+	clear(m.pix)
+	clear(m.lo)
+	clear(m.hi)
+	clear(m.olo)
+	clear(m.ohi)
+}
+
+// intersect multiplies the mask by other's coverage over cb. Only the mask
+// is combined; a rectangle clip stays the clip state's rect, applied when
+// drawing.
+func (m *clipMask) intersect(other *clipMask, cb image.Rectangle) {
+	b := m.bounds.Intersect(other.bounds).Intersect(cb)
+	for y := m.bounds.Min.Y; y < m.bounds.Max.Y; y++ {
+		r := y - m.bounds.Min.Y
+		row := m.pix[r*m.stride : (r+1)*m.stride]
+		if y < b.Min.Y || y >= b.Max.Y {
+			clear(row)
+			continue
+		}
+		or := y - other.bounds.Min.Y
+		x0, x1 := max(b.Min.X, int(other.lo[or])), min(b.Max.X, int(other.hi[or]))
+		if x0 >= x1 {
+			clear(row)
+			continue
+		}
+		dst := row[x0-m.bounds.Min.X : x1-m.bounds.Min.X]
+		src := other.pix[or*other.stride+x0-other.bounds.Min.X : or*other.stride+x1-other.bounds.Min.X]
+		for i := range dst {
+			dst[i] = uint8(div255(uint32(dst[i]) * uint32(src[i])))
+		}
+		clear(row[:x0-m.bounds.Min.X])
+		clear(row[x1-m.bounds.Min.X:])
+	}
+}
 func (m *clipMask) apply(y, x int, cov []uint8) (int, []uint8) {
 	r := y - m.bounds.Min.Y
 	if r < 0 || r >= len(m.lo) {
